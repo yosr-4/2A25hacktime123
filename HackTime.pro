@@ -25,7 +25,7 @@ SOURCES += \
     hacktime.cpp \
     main.cpp \
     participant.cpp \
-    participantborne.cpp \
+    participantalerte.cpp \
     participantui.cpp \
     statsemploye.cpp
 
@@ -36,7 +36,7 @@ HEADERS += \
     employe.h \
     hacktime.h \
     participant.h \
-    participantborne.h \
+    participantalerte.h \
     participantui.h \
     statsemploye.h
 

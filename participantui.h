@@ -12,10 +12,11 @@
 
 class QTableWidget;
 class QLabel;
+class QCheckBox;
 class QHBoxLayout;
 class QWidget;
 class QEvent;
-class BornePointage;
+class AlerteSonore;
 
 namespace Ui { class HackTime; }
 
@@ -50,11 +51,12 @@ private:
     QHBoxLayout *paginationLayout = nullptr;
     QString m_styleBase;
 
-    // ---- Scénario Arduino : barrière d'accès (participantborne.h) ----
-    BornePointage *borne = nullptr;
-    QLabel *lblBorneEtat = nullptr;
-    QLabel *lblBornePresents = nullptr;
-    QLabel *lblBorneMessage = nullptr;
+    // ---- Demi-scénario Arduino : alerte sonore d'engagement (participantalerte.h) ----
+    AlerteSonore *alerte = nullptr;
+    QLabel *lblAlerteEtat = nullptr;
+    QLabel *lblAlerteBilan = nullptr;
+    QLabel *lblAlerteMessage = nullptr;
+    QCheckBox *chkSonAuto = nullptr;
 
     QList<InfoParticipant> m_liste;     // participants actuellement affichés (après recherche et tri)
 
@@ -72,11 +74,10 @@ private:
     void updatePagination();
     void applyStyleSheet();
 
-    void creerCarteBorne();
-    void majCarteBorne();
-    void selectionnerFraction(double fraction);   // potentiomètre : choisit une ligne du tableau
-    void pointerSelection(bool depuisBorne);      // bouton ENTRER (ou bouton de test) : pointage via Oracle
-    void selectionnerParId(const QString &id);
+    void creerCarteAlerte();
+    void majCarteAlerte();
+    void alerteEngagement();                      // bilan Oracle -> son du buzzer
+    void alerteAutomatique(int type);             // son déclenché par une action (si « Son automatique » est coché)
 };
 
 #endif // PARTICIPANTUI_H
