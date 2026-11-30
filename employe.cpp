@@ -1,5 +1,6 @@
 #include "employe.h"
 
+#include <QRegularExpression>
 #include <QSqlError>
 #include <QVariant>
 #include <algorithm>
@@ -114,6 +115,57 @@ bool Employe::loginExiste(const QString &login, int saufId)
     if (q.exec() && q.next())
         return q.value(0).toInt() > 0;
     return false;
+}
+
+bool Employe::motDePasseValide(const QString &mdp, QString *erreur)
+{
+    static const QRegularExpression contientLettre("[A-Za-z]");
+    static const QRegularExpression contientChiffre("[0-9]");
+    QString message;
+    if (mdp.size() < 6)
+        message = "Le mot de passe doit contenir au moins 6 caractères.";
+    else if (!mdp.contains(contientLettre) || !mdp.contains(contientChiffre))
+        message = "Le mot de passe doit contenir des lettres et des chiffres.";
+    if (erreur)
+        *erreur = message;
+    return message.isEmpty();
+}
+
+// ---------------------------------------------------------------- Mot de passe oublié
+
+// Compte cherché par son login ou son adresse e-mail (sans tenir compte des majuscules)
+bool Employe::trouverParLoginOuEmail(const QString &saisie, Employe *resultat)
+{
+    QSqlQuery query;
+    query.prepare("SELECT ID_EMPLOYE, NOM, PRENOM, EMAIL, ROLE, LOGIN FROM EMPLOYE "
+                  "WHERE LOWER(LOGIN) = :saisie OR LOWER(EMAIL) = :saisie");
+    query.bindValue(":saisie", saisie.trimmed().toLower());
+    if (!query.exec() || !query.next())
+        return false;
+    *resultat = Employe(query.value(0).toInt(), query.value(1).toString(), query.value(2).toString(),
+                        query.value(3).toString(), query.value(4).toString(), query.value(5).toString(),
+                        QString());
+    return true;
+}
+
+QString Employe::acces(int id)
+{
+    QSqlQuery query;
+    query.prepare("SELECT NVL(ACCES, CASE ROLE WHEN 'ADMINISTRATEUR' THEN 'TOUT' ELSE 'EMPLOYES' END) "
+                  "FROM EMPLOYE WHERE ID_EMPLOYE = :id");
+    query.bindValue(":id", id);
+    if (query.exec() && query.next())
+        return query.value(0).toString();
+    return QString();   // colonne ACCES absente
+}
+
+bool Employe::changerMotDePasse(int id, const QString &mdp)
+{
+    QSqlQuery query;
+    query.prepare("UPDATE EMPLOYE SET MDP = :mdp WHERE ID_EMPLOYE = :id");
+    query.bindValue(":mdp", mdp);
+    query.bindValue(":id", id);
+    return query.exec() && query.numRowsAffected() == 1;
 }
 
 bool Employe::ajouter(QString *erreur)
@@ -393,6 +445,49 @@ bool CompetitionGeree::transfererGestion(int idCompetition, int ancien, int nouv
     q.bindValue(":comp", idCompetition);
     q.bindValue(":ancien", ancien);
     return q.exec();
+}
+
+// Compétitions dont l'employé est le jury (colonne ID_JURY ajoutée par tout_relier_oracle.sql)
+QList<CompetitionGeree> CompetitionGeree::jugeesPar(int idEmploye)
+{
+    QList<CompetitionGeree> liste;
+    QSqlQuery q;
+    q.prepare("SELECT ID_COMPETITION, NOM, THEME, TO_CHAR(DATE_DEBUT, 'YYYY-MM-DD'),"
+              " TO_CHAR(DATE_FIN, 'YYYY-MM-DD'), STATUT, MODE_COMP"
+              " FROM COMPETITION WHERE ID_JURY = :id ORDER BY DATE_DEBUT");
+    q.bindValue(":id", idEmploye);
+    if (!q.exec())
+        return liste;   // colonne ID_JURY absente : aucune
+    while (q.next()) {
+        CompetitionGeree c;
+        c.id = q.value(0).toInt();
+        c.nom = q.value(1).toString();
+        c.theme = q.value(2).toString();
+        c.dateDebut = QDate::fromString(q.value(3).toString(), "yyyy-MM-dd");
+        c.dateFin = QDate::fromString(q.value(4).toString(), "yyyy-MM-dd");
+        c.statut = q.value(5).toString();
+        c.mode = q.value(6).toString();
+        liste << c;
+    }
+    return liste;
+}
+
+QMap<int, int> CompetitionGeree::nombreEquipes()
+{
+    QMap<int, int> nombres;
+    QSqlQuery q("SELECT ID_COMPETITION, COUNT(*) FROM EQUIPE GROUP BY ID_COMPETITION");
+    while (q.next())
+        nombres[q.value(0).toInt()] = q.value(1).toInt();
+    return nombres;
+}
+
+QMap<int, int> CompetitionGeree::nombreAteliers()
+{
+    QMap<int, int> nombres;
+    QSqlQuery q("SELECT ID_COMPETITION, COUNT(*) FROM ATELIER GROUP BY ID_COMPETITION");
+    while (q.next())
+        nombres[q.value(0).toInt()] = q.value(1).toInt();
+    return nombres;
 }
 
 // ======================================================================

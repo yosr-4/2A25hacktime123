@@ -118,6 +118,11 @@ private slots:
 
     void ajouterEmployesDemo();
 
+    // Mot de passe oublié (page de connexion) et notifications
+    void motDePasseOublieEmp();
+    void verifierNotificationsEmp();
+    void afficherHistoriqueEmp();
+
 private:
     // ----- accès : chaque compte n'ouvre que sa gestion (colonne ACCES de EMPLOYE)
     void limiterAcces(const QString &module);
@@ -217,8 +222,12 @@ private:
     QList<int> idsEnAlerte() const;
     QString categorieCharge(const Employe &e) const;
     const Employe *employeParId(int id) const;
+    void notifierEmp(const QString &action, const QString &message);   // enregistre dans NOTIFICATION
+    QString auteurEmp() const;                                        // login du compte connecté
+    QWidget *panneauNotificationsEmp(const QList<Alerte> &alertes, int nonLues);   // contenu de la cloche
+    QString descriptionFiltresEmp() const;                            // filtres rappelés dans les exports
 
-    Employe Etmp;                               // objet utilisé pour appeler supprimer()
+    Employe Etmp;                              // objet utilisé pour appeler supprimer()
     QList<Employe> m_employes;                  // employés lus dans la base
     QList<CompetitionGeree> m_competitionsEmp;  // compétitions et leurs responsables (GERER)
     QList<LigneRapport> m_rapportEmp;           // compte rendu de la dernière répartition
@@ -235,6 +244,8 @@ private:
     QLabel *m_toastEmp = nullptr;               // message temporaire en bas de la page
     QTimer *m_toastTimerEmp = nullptr;
     StatsWidget *m_statsEmp = nullptr;          // graphique de l'onglet Statistiques
+    QTimer *m_timerNotifEmp = nullptr;          // vérifie les nouvelles notifications
+    int m_dernierIdNotifEmp = 0;                // dernière notification déjà signalée
 };
 
 #endif // HACKTIME_H

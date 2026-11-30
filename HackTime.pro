@@ -1,4 +1,10 @@
-QT += core gui widgets sql printsupport
+QT += core gui widgets sql printsupport network
+
+# Module Employés : export Excel .xlsx (fichiers XML compressés avec QZipWriter)
+QT += core-private
+
+# Module Employés : smtp.ini (envoi du code « mot de passe oublié ») est cherché dans ce dossier
+DEFINES += DOSSIER_PROJET=\\\"$$PWD\\\"
 
 # Borne Arduino : nécessite le module Qt Serial Port.
 # S'il n'est pas installé, l'application compile quand même (sans la borne).
@@ -24,10 +30,15 @@ SOURCES += \
     employe.cpp \
     hacktime.cpp \
     main.cpp \
+    motdepasseoublie.cpp \
+    notification.cpp \
     participant.cpp \
     participantalerte.cpp \
     participantui.cpp \
-    statsemploye.cpp
+    rapportemploye.cpp \
+    smtp.cpp \
+    statsemploye.cpp \
+    verificationemail.cpp
 
 HEADERS += \
     arduino.h \
@@ -35,13 +46,19 @@ HEADERS += \
     connection.h \
     employe.h \
     hacktime.h \
+    motdepasseoublie.h \
+    notification.h \
     participant.h \
     participantalerte.h \
     participantui.h \
-    statsemploye.h
+    rapportemploye.h \
+    smtp.h \
+    statsemploye.h \
+    verificationemail.h
 
 FORMS += \
     hacktime.ui
 
 RESOURCES += \
+    employes.qrc \
     ressources.qrc

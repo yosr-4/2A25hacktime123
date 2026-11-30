@@ -3,6 +3,15 @@
 #include "competition.h"
 #include "employe.h"
 #include "statsemploye.h"
+#include "notification.h"
+#include "rapportemploye.h"
+#include "smtp.h"
+#include "verificationemail.h"
+#include "motdepasseoublie.h"
+#include <QApplication>
+#include <QFontMetrics>
+#include <QTableView>
+#include <QWidgetAction>
 #include "arduino.h"
 #include "participantui.h"
 
@@ -2204,13 +2213,6 @@ bool chargePlusForteEmp(const QPair<int, int> &a, const QPair<int, int> &b)
     return a.second < b.second;
 }
 
-QString champCsvEmp(const QString &valeur)
-{
-    QString v = valeur;
-    v.replace("\"", "\"\"");
-    return "\"" + v + "\"";
-}
-
 } // namespace
 
 // ---------------------------------------------------------------- Initialisation du module
@@ -2239,6 +2241,24 @@ void HackTime::initEmploye()
     m_toastTimerEmp->setSingleShot(true);
     connect(m_toastTimerEmp, &QTimer::timeout, m_toastEmp, &QWidget::hide);
 
+    // « Mot de passe oublié ? » de la page de connexion : code envoyé par e-mail (SMTP)
+    connect(ui->BForgotCompet, &QPushButton::clicked, this, &HackTime::motDePasseOublieEmp);
+
+    // Notifications : les nouvelles entrées de la table NOTIFICATION sont vérifiées toutes les 15 s
+    m_dernierIdNotifEmp = Notification::dernierId();
+    m_timerNotifEmp = new QTimer(this);
+    connect(m_timerNotifEmp, &QTimer::timeout, this, &HackTime::verifierNotificationsEmp);
+    m_timerNotifEmp->start(15000);
+
+    // À l'ouverture de la page Employés : compte connecté affiché et données rechargées
+    connect(ui->stackedHackTime, &QStackedWidget::currentChanged, this, [this]() {
+        if (ui->stackedHackTime->currentWidget() != ui->pageEmployes)
+            return;
+        m_utilisateurEmp = auteurEmp();
+        ui->boutonUtilisateur->setText("👤  " + m_utilisateurEmp + "  ▾");
+        rafraichirToutEmp();
+    });
+
     m_employes = Employe::tous();
     if (!m_employes.isEmpty())
         m_selectionEmp = m_employes.first().getId();
@@ -2248,26 +2268,15 @@ void HackTime::initEmploye()
 // ---------------------------------------------------------------- Barre du haut
 void HackTime::preparerBarreHauteEmp()
 {
-    // Cloche : alertes de charge
+    // Cloche : alertes de charge + notifications (panneau dessiné, voir panneauNotificationsEmp)
     m_menuAlertesEmp = new QMenu(this);
+    m_menuAlertesEmp->setStyleSheet("QMenu { background: white; border: 1px solid #d5dcea; padding: 0; }");
     ui->cloche->setMenu(m_menuAlertesEmp);
 
-    // Utilisateur connecté : Administrateur ou Responsable RH
+    // Compte connecté (affiché à l'ouverture de la page)
     QMenu *menu = new QMenu(this);
-    QActionGroup *groupe = new QActionGroup(menu);
-    const QStringList roles = QStringList() << "Administrateur" << "Responsable RH";
-    for (int i = 0; i < roles.size(); ++i) {
-        const QString role = roles.at(i);
-        QAction *action = menu->addAction(role);
-        action->setCheckable(true);
-        action->setChecked(i == 0);
-        groupe->addAction(action);
-        connect(action, &QAction::triggered, this, [this, role]() {
-            m_utilisateurEmp = role;
-            ui->boutonUtilisateur->setText(role == "Administrateur" ? "👤  Admin  ▾" : "👤  Resp. RH  ▾");
-            messageEmp("Connecté en tant que " + role + ".");
-        });
-    }
+    QAction *historique = menu->addAction("📋  Historique des notifications");
+    connect(historique, &QAction::triggered, this, &HackTime::afficherHistoriqueEmp);
     menu->addSeparator();
     QAction *demo = menu->addAction("Ajouter des employés de démonstration");
     connect(demo, &QAction::triggered, this, &HackTime::ajouterEmployesDemo);
@@ -2313,6 +2322,10 @@ void HackTime::preparerOngletListeEmp()
     ui->tableEmployes->setColumnHidden(ColEmpId, true);
     enTete->setSectionsClickable(true);
     enTete->setSortIndicatorShown(true);
+
+    // PDF : fiche personnelle de l'employé sélectionné (pas toute la liste)
+    ui->boutonPdf->setText("Fiche PDF");
+    ui->boutonPdf->setToolTip("Fiche PDF de l'employé sélectionné : uniquement ses données");
 
     // Signaux
     connect(ui->boutonPdf, &QPushButton::clicked, this, &HackTime::exporterPdfEmp);
@@ -2531,22 +2544,19 @@ void HackTime::rafraichirIndicateursEmp()
     ui->kpiSurcharge->setText(QString::number(nombre));
     ui->kpiSurcharge->setStyleSheet(nombre > 0 ? "color:#d33a3a;" : "");
 
-    // Cloche et menu des alertes
-    ui->cloche->setText(nombre > 0 ? QString("🔔 %1").arg(nombre) : QString("🔔"));
-    ui->cloche->setStyleSheet(nombre > 0 ? "QToolButton{color:#d33a3a;}" : "");
+    // Cloche : alertes de charge + notifications non lues
+    const int nonLues = Notification::nombreNonLues();
+    const int total = nombre + nonLues;
+    ui->cloche->setText(total > 0 ? QString("🔔 %1").arg(total) : QString("🔔"));
+    ui->cloche->setStyleSheet(nombre > 0 ? "QToolButton{color:#d33a3a;}"
+                                         : (nonLues > 0 ? "QToolButton{color:#1a5ae8;}" : ""));
+    ui->cloche->setToolTip(QString("%1 alerte(s), %2 notification(s) non lue(s)").arg(nombre).arg(nonLues));
+
+    // Le menu de la cloche contient un panneau dessiné (alertes + notifications)
     m_menuAlertesEmp->clear();
-    if (liste.isEmpty()) {
-        QAction *aucune = m_menuAlertesEmp->addAction("Aucune alerte : la gestion des compétitions est bien répartie.");
-        aucune->setEnabled(false);
-    }
-    for (int i = 0; i < liste.size(); ++i) {
-        const int id = liste.at(i).idEmploye;
-        QAction *action = m_menuAlertesEmp->addAction("⚠  " + liste.at(i).message);
-        connect(action, &QAction::triggered, this, [this, id]() {
-            ui->onglets->setCurrentIndex(2);
-            selectionnerEmploye(id);
-        });
-    }
+    QWidgetAction *panneau = new QWidgetAction(m_menuAlertesEmp);
+    panneau->setDefaultWidget(panneauNotificationsEmp(liste, nonLues));
+    m_menuAlertesEmp->addAction(panneau);
     ui->onglets->setTabText(2, nombre > 0 ? QString("⏱  Charge de travail (%1)").arg(nombre)
                                         : QString("⏱  Charge de travail"));
 }
@@ -2971,10 +2981,9 @@ void HackTime::enregistrerEmploye()
     // Contrôles de saisie
     static const QRegularExpression formatEmail("^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$");
     static const QRegularExpression formatLogin("^[A-Za-z0-9._-]+$");
-    static const QRegularExpression contientLettre("[A-Za-z]");
-    static const QRegularExpression contientChiffre("[0-9]");
     const bool modification = m_editionEmp != 0;
     QString erreur;
+    QString erreurMdp;
     QWidget *champ = nullptr;
     if (e.getNom().isEmpty()) {
         erreur = "Saisissez le nom.";
@@ -3003,11 +3012,8 @@ void HackTime::enregistrerEmploye()
     } else if (!modification && mdp.isEmpty()) {
         erreur = "Saisissez le mot de passe.";
         champ = ui->fMdp;
-    } else if (!mdp.isEmpty() && mdp.size() < 6) {
-        erreur = "Le mot de passe doit contenir au moins 6 caractères.";
-        champ = ui->fMdp;
-    } else if (!mdp.isEmpty() && (!mdp.contains(contientLettre) || !mdp.contains(contientChiffre))) {
-        erreur = "Le mot de passe doit contenir des lettres et des chiffres.";
+    } else if (!mdp.isEmpty() && !Employe::motDePasseValide(mdp, &erreurMdp)) {
+        erreur = erreurMdp;
         champ = ui->fMdp;
     }
     if (!erreur.isEmpty()) {
@@ -3015,6 +3021,38 @@ void HackTime::enregistrerEmploye()
         ui->formErreur->show();
         champ->setFocus();
         return;
+    }
+
+    // Vérification de l'adresse e-mail (nouvel employé, ou e-mail modifié) :
+    //  1. le domaine doit recevoir des e-mails (DNS MX) ;
+    //  2. un code est envoyé à l'adresse et doit être retapé (voir verificationemail.cpp).
+    const Employe *ancien = employeParId(m_editionEmp);
+    const bool emailNouveau = !modification || !ancien || ancien->getEmail().toLower() != e.getEmail();
+    if (emailNouveau) {
+        QString erreurEmail;
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        const bool domaineValide = Smtp::domaineRecoitEmails(e.getEmail(), &erreurEmail);
+        QApplication::restoreOverrideCursor();
+        if (!domaineValide) {
+            ui->formErreur->setText("Adresse e-mail incorrecte : " + erreurEmail);
+            ui->formErreur->show();
+            ui->fEmail->setFocus();
+            return;
+        }
+        VerificationEmail verification(e.getEmail(), e.getPrenom(), this);
+        if (!verification.envoyerCode(&erreurEmail)) {
+            ui->formErreur->setText("Adresse e-mail incorrecte : le code de vérification n'a pas pu être envoyé.\n"
+                                    + erreurEmail);
+            ui->formErreur->show();
+            ui->fEmail->setFocus();
+            return;
+        }
+        if (verification.exec() != QDialog::Accepted) {
+            ui->formErreur->setText("Adresse e-mail non vérifiée : l'employé n'a pas été enregistré.");
+            ui->formErreur->show();
+            ui->fEmail->setFocus();
+            return;
+        }
     }
 
     const QList<int> avant = idsEnAlerte();
@@ -3026,6 +3064,8 @@ void HackTime::enregistrerEmploye()
     }
 
     const QString nomComplet = e.nomComplet();
+    notifierEmp(modification ? "MODIFICATION" : "AJOUT",
+                QString("Employé %1 : %2 (%3)").arg(modification ? "modifié" : "ajouté", nomComplet, e.libelleRole()));
     m_selectionEmp = e.getId();
     m_editionEmp = 0;
     rafraichirToutEmp();
@@ -3076,6 +3116,7 @@ void HackTime::supprimerEmploye(int id)
         messageEmp("La suppression a échoué. Réessayez.", true);
         return;
     }
+    notifierEmp("SUPPRESSION", "Employé supprimé : " + nomComplet);
     const bool etaitEnEdition = (m_editionEmp == id);
     if (etaitEnEdition)
         m_editionEmp = 0;
@@ -3115,66 +3156,44 @@ void HackTime::trierParColonneEmp(int colonne)
     rafraichirListeEmp();
 }
 
+// Filtres de la liste, rappelés en tête des exports
+QString HackTime::descriptionFiltresEmp() const
+{
+    QStringList filtres;
+    if (!ui->recherche->text().trimmed().isEmpty())
+        filtres << "recherche « " + ui->recherche->text().trimmed() + " »";
+    if (ui->filtreRole->currentIndex() > 0)
+        filtres << "rôle " + ui->filtreRole->currentText();
+    if (ui->filtreCharge->currentIndex() > 0)
+        filtres << "charge " + ui->filtreCharge->currentText();
+    const QString tri = "tri par " + ui->triCombo->currentText().toLower();
+    return filtres.isEmpty() ? "aucun (tous les employés), " + tri : filtres.join(", ") + ", " + tri;
+}
+
+// Export PDF : fiche de l'employé sélectionné, avec uniquement ses données (voir rapportemploye.cpp)
 void HackTime::exporterPdfEmp()
 {
-    const QList<Employe> lignes = listeFiltreeEmp();
-    if (lignes.isEmpty()) {
-        messageEmp("Aucun employé à exporter avec ces filtres.", true);
+    const Employe *e = employeParId(m_selectionEmp);
+    if (!e) {
+        messageEmp("Sélectionnez un employé dans la liste pour éditer sa fiche PDF.", true);
         return;
     }
-    QString chemin = QFileDialog::getSaveFileName(this, "Exporter la liste en PDF",
-                                                  "employes-hacktime.pdf", "Document PDF (*.pdf)");
+    const QString nomFichier = "fiche-" + Employe::sansAccents(e->nomComplet()).replace(' ', '-') + ".pdf";
+    QString chemin = QFileDialog::getSaveFileName(this, "Fiche PDF de " + e->nomComplet(), nomFichier,
+                                                  "Document PDF (*.pdf)");
     if (chemin.isEmpty())
         return;
     if (!chemin.endsWith(".pdf", Qt::CaseInsensitive))
         chemin += ".pdf";
 
-    QString html;
-    html += "<h2 style=\"color:#0b1b58;\">HackTime - Liste des employés</h2>";
-    html += QString("<p style=\"color:#65708b;\">%1 employé(s) - exporté le %2 par %3</p>")
-                .arg(lignes.size())
-                .arg(QDate::currentDate().toString("dd/MM/yyyy"), m_utilisateurEmp.toHtmlEscaped());
-    html += "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"5\">";
-    html += "<tr>";
-    const QStringList entetes = QStringList() << "Nom" << "Prénom" << "E-mail" << "Rôle"
-                                              << "Login" << "Compétitions actives" << "Charge";
-    for (int i = 0; i < entetes.size(); ++i)
-        html += "<th align=\"left\" bgcolor=\"#0b1b58\"><font color=\"#ffffff\">" + entetes.at(i) + "</font></th>";
-    html += "</tr>";
-    for (int i = 0; i < lignes.size(); ++i) {
-        const Employe &e = lignes.at(i);
-        QString couleur;
-        const QString fond = (i % 2 == 0) ? "#f3f6fc" : "#ffffff";
-        const QStringList valeurs = QStringList() << e.getNom() << e.getPrenom() << e.getEmail() << e.libelleRole()
-                                                  << e.getLogin()
-                                                  << texteChargeEmp(Employe::charge(e.getId(), m_competitionsEmp))
-                                                  << Employe::etat(e, m_competitionsEmp, &couleur);
-        html += "<tr>";
-        for (int c = 0; c < valeurs.size(); ++c)
-            html += "<td bgcolor=\"" + fond + "\">" + valeurs.at(c).toHtmlEscaped() + "</td>";
-        html += "</tr>";
-    }
-    html += "</table>";
-
-    QPrinter imprimante(QPrinter::HighResolution);
-    imprimante.setOutputFormat(QPrinter::PdfFormat);
-    imprimante.setOutputFileName(chemin);
-    imprimante.setPageSize(QPageSize(QPageSize::A4));
-    imprimante.setPageOrientation(QPageLayout::Landscape);
-
-    QTextDocument document;
-    document.setDefaultFont(QFont("Arial", 9));
-    document.setHtml(html);
-    document.print(&imprimante);
-
-    if (QFile::exists(chemin))
-        messageEmp("Liste exportée en PDF : " + chemin);
+    RapportEmploye rapport(QList<Employe>() << *e, m_employes, m_competitionsEmp, auteurEmp(), QString());
+    if (rapport.exporterFichePdf(*e, chemin))
+        messageEmp("Fiche PDF de " + e->nomComplet() + " exportée : " + chemin);
     else
         messageEmp("L'export PDF a échoué. Vérifiez que le dossier est accessible.", true);
 }
 
-// Export Excel : fichier CSV (séparateur « ; », encodage UTF-8 avec BOM),
-// qu'Excel ouvre directement avec les colonnes et les accents corrects.
+// Export Excel : classeur .xlsx à 3 feuilles (Employés, Statistiques, Compétitions)
 void HackTime::exporterExcelEmp()
 {
     const QList<Employe> lignes = listeFiltreeEmp();
@@ -3182,36 +3201,19 @@ void HackTime::exporterExcelEmp()
         messageEmp("Aucun employé à exporter avec ces filtres.", true);
         return;
     }
-    QString chemin = QFileDialog::getSaveFileName(this, "Exporter la liste pour Excel",
-                                                  "employes-hacktime.csv", "Fichier Excel CSV (*.csv)");
+    QString chemin = QFileDialog::getSaveFileName(this, "Exporter vers Excel",
+                                                  "employes-hacktime.xlsx", "Classeur Excel (*.xlsx)");
     if (chemin.isEmpty())
         return;
-    if (!chemin.endsWith(".csv", Qt::CaseInsensitive))
-        chemin += ".csv";
+    if (!chemin.endsWith(".xlsx", Qt::CaseInsensitive))
+        chemin += ".xlsx";
 
-    QStringList contenu;
-    contenu << (QStringList() << "Nom" << "Prénom" << "E-mail" << "Rôle" << "Login"
-                              << "Compétitions actives" << "Charge").join(";");
-    for (int i = 0; i < lignes.size(); ++i) {
-        const Employe &e = lignes.at(i);
-        QString couleur;
-        contenu << (QStringList() << champCsvEmp(e.getNom()) << champCsvEmp(e.getPrenom())
-                                  << champCsvEmp(e.getEmail()) << champCsvEmp(e.libelleRole()) << champCsvEmp(e.getLogin())
-                                  << champCsvEmp(texteChargeEmp(Employe::charge(e.getId(), m_competitionsEmp)))
-                                  << champCsvEmp(Employe::etat(e, m_competitionsEmp, &couleur)))
-                       .join(";");
-    }
-
-    QFile fichier(chemin);
-    if (!fichier.open(QIODevice::WriteOnly)) {
-        messageEmp("Impossible d'écrire le fichier. Fermez-le dans Excel s'il est ouvert, puis réessayez.", true);
-        return;
-    }
-    fichier.write("\xEF\xBB\xBF");
-    fichier.write(contenu.join("\r\n").toUtf8());
-    fichier.write("\r\n");
-    fichier.close();
-    messageEmp("Liste exportée pour Excel : " + chemin);
+    RapportEmploye rapport(lignes, m_employes, m_competitionsEmp, auteurEmp(), descriptionFiltresEmp());
+    QString erreur;
+    if (rapport.exporterExcel(chemin, &erreur))
+        messageEmp("Classeur Excel exporté (3 feuilles) : " + chemin);
+    else
+        messageEmp(erreur, true);
 }
 
 // ======================================================================
@@ -3221,6 +3223,14 @@ void HackTime::afficherRapportEmp(const QList<LigneRapport> &rapport)
 {
     m_rapportEmp = rapport;
     m_rapportVisibleEmp = true;
+    int deplacees = 0;
+    for (int i = 0; i < rapport.size(); ++i) {
+        if (rapport.at(i).deplacee)
+            ++deplacees;
+    }
+    if (deplacees > 0)
+        notifierEmp("AFFECTATION", QString("Répartition automatique : %1 compétition(s) confiée(s) à un nouveau responsable")
+                                       .arg(deplacees));
     rafraichirToutEmp();
     ui->onglets->setCurrentIndex(3);
 
@@ -3254,6 +3264,15 @@ void HackTime::changerResponsableEmp(int idCompetition, int idEmploye)
         messageEmp("Le responsable n'a pas pu être enregistré. Réessayez.", true);
         return;
     }
+    QString nomCompetition;
+    for (int i = 0; i < m_competitionsEmp.size(); ++i) {
+        if (m_competitionsEmp.at(i).id == idCompetition)
+            nomCompetition = m_competitionsEmp.at(i).nom;
+    }
+    const Employe *responsable = employeParId(idEmploye);
+    notifierEmp("AFFECTATION", responsable
+                    ? QString("« %1 » confiée à %2").arg(nomCompetition, responsable->nomComplet())
+                    : QString("« %1 » n'a plus de responsable").arg(nomCompetition));
     m_rapportVisibleEmp = false;
     rafraichirToutEmp();
     signalerNouvellesAlertesEmp(avant);
@@ -3279,7 +3298,372 @@ void HackTime::ajouterEmployesDemo()
         messageEmp("L'ajout des employés de démonstration a échoué.", true);
         return;
     }
+    if (ajoutes > 0)
+        notifierEmp("AJOUT", QString("%1 employé(s) de démonstration ajouté(s)").arg(ajoutes));
     rafraichirToutEmp();
     messageEmp(ajoutes == 0 ? QString("Les employés de démonstration sont déjà dans la base.")
                          : QString("%1 employé(s) de démonstration ajouté(s).").arg(ajoutes));
+}
+
+// ======================================================================
+//  Notifications (table NOTIFICATION) et mot de passe oublié
+// ======================================================================
+
+// Couleurs d'une notification selon son action (fond de la pastille, couleur de l'icône)
+static void couleursActionEmp(const QString &action, QString *fond, QString *encre)
+{
+    if (action == "AJOUT") {
+        *fond = "#dcf5e5"; *encre = "#1c9552";
+    } else if (action == "SUPPRESSION") {
+        *fond = "#fde5e5"; *encre = "#d33a3a";
+    } else if (action == "AFFECTATION") {
+        *fond = "#efe7ff"; *encre = "#7a4be0";
+    } else if (action == "MOT_DE_PASSE") {
+        *fond = "#fff0dc"; *encre = "#a85f00";
+    } else {
+        *fond = "#e2ebff"; *encre = "#1a5ae8";
+    }
+}
+
+// Clic sur un cadre du panneau de la cloche. L'action est différée (singleShot) :
+// elle recharge la cloche, ce qui détruit le panneau, donc pas pendant son propre clic.
+class ClicEmp : public QObject
+{
+public:
+    ClicEmp(QWidget *cible, std::function<void()> action)
+        : QObject(cible), action(action)
+    {
+        cible->installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject *, QEvent *evenement) override
+    {
+        if (evenement->type() == QEvent::MouseButtonRelease) {
+            QTimer::singleShot(0, action);
+            return true;
+        }
+        return false;
+    }
+
+private:
+    std::function<void()> action;
+};
+
+static QString libelleActionEmp(const QString &action)
+{
+    if (action == "AJOUT")
+        return "Ajout";
+    if (action == "SUPPRESSION")
+        return "Suppression";
+    if (action == "AFFECTATION")
+        return "Affectation";
+    if (action == "MOT_DE_PASSE")
+        return "Sécurité";
+    return "Modification";
+}
+
+// Une carte du panneau : pastille + texte + étiquette d'action et date (+ point bleu si non lue)
+static QFrame *ligneNotificationEmp(const QString &icone, const QString &fond, const QString &encre,
+                                    const QString &etiquette, const QString &texte, const QString &detail,
+                                    bool nonLue, bool alerte)
+{
+    QFrame *ligne = new QFrame;
+    ligne->setObjectName("ligneNotif");
+    ligne->setAttribute(Qt::WA_Hover);
+    ligne->setCursor(Qt::PointingHandCursor);
+    ligne->setProperty("etat", alerte ? "alerte" : (nonLue ? "nonlue" : "lue"));
+    QHBoxLayout *l = new QHBoxLayout(ligne);
+    l->setContentsMargins(12, 11, 14, 11);
+    l->setSpacing(12);
+
+    QLabel *pastille = new QLabel(icone);
+    pastille->setFixedSize(40, 40);
+    pastille->setAlignment(Qt::AlignCenter);
+    pastille->setStyleSheet(QString("background:%1;border-radius:20px;font-size:17px;").arg(fond));
+    l->addWidget(pastille, 0, Qt::AlignTop);
+
+    // hauteur calculée avec la vraie police : le texte peut tenir sur plusieurs lignes
+    const int largeurTexte = 312;
+    QFont policeMessage = QApplication::font();
+    policeMessage.setPointSizeF(9.5);
+    policeMessage.setBold(nonLue || alerte);
+    const int hauteurMessage = QFontMetrics(policeMessage)
+                                   .boundingRect(QRect(0, 0, largeurTexte, 10000), Qt::TextWordWrap, texte)
+                                   .height() + 2;
+
+    QVBoxLayout *textes = new QVBoxLayout;
+    textes->setSpacing(5);
+    QLabel *message = new QLabel(texte);
+    message->setWordWrap(true);
+    message->setFont(policeMessage);
+    message->setFixedSize(largeurTexte, hauteurMessage);
+    message->setStyleSheet(QString("color:%1;").arg(alerte ? "#b02a2a" : (nonLue ? "#0f1a38" : "#3d4a66")));
+    textes->addWidget(message);
+
+    QHBoxLayout *infos = new QHBoxLayout;
+    infos->setSpacing(8);
+    QLabel *tag = new QLabel(etiquette);
+    tag->setStyleSheet(QString("background:%1;color:%2;border-radius:7px;padding:1px 8px;"
+                               "font-size:7.5pt;font-weight:bold;").arg(fond, encre));
+    infos->addWidget(tag);
+    QLabel *quand = new QLabel(detail);
+    quand->setStyleSheet("color:#8a94a8;font-size:8pt;");
+    infos->addWidget(quand);
+    infos->addStretch();
+    textes->addLayout(infos);
+    l->addLayout(textes, 1);
+
+    QLabel *point = new QLabel;
+    point->setFixedSize(10, 10);
+    point->setStyleSheet(nonLue ? "background:#1a5ae8;border-radius:5px;" : "background:transparent;");
+    l->addWidget(point, 0, Qt::AlignVCenter);
+
+    const QList<QLabel *> etiquettes = ligne->findChildren<QLabel *>();
+    for (int i = 0; i < etiquettes.size(); ++i)
+        etiquettes.at(i)->setAttribute(Qt::WA_TransparentForMouseEvents);
+    ligne->setMinimumHeight(qMax(40, hauteurMessage + 5 + 18) + 22);
+    return ligne;
+}
+
+// Contenu de la cloche : en-tête, alertes de charge, 8 dernières notifications, historique
+QWidget *HackTime::panneauNotificationsEmp(const QList<Alerte> &alertes, int nonLues)
+{
+    QFrame *panneau = new QFrame;
+    panneau->setObjectName("panneauNotif");
+    panneau->setFixedWidth(470);
+    panneau->setStyleSheet(
+        "QFrame#panneauNotif { background: white; }"
+        "QLabel { background: transparent; }"
+        "QLabel#titreNotif { color: #0f1a38; font-size: 13.5pt; font-weight: bold; }"
+        "QLabel#sousTitreNotif { color: #8a94a8; font-size: 8.5pt; }"
+        "QLabel#badgeNotif { background: #1a5ae8; color: white; border-radius: 10px; padding: 3px 10px;"
+        "                    font-size: 8pt; font-weight: bold; }"
+        "QLabel#sectionNotif { color: #8a94a8; font-size: 7.5pt; font-weight: bold; }"
+        "QPushButton#lienNotif { border: 1px solid #d6e2ff; border-radius: 8px; background: #f5f8ff;"
+        "                        color: #1a5ae8; font-weight: bold; font-size: 8.5pt; padding: 6px 10px; }"
+        "QPushButton#lienNotif:hover { background: #e9effc; }"
+        "QPushButton#lienNotif:disabled { color: #b6bfd0; border-color: #eef1f6; background: white; }"
+        "QFrame#ligneNotif { border-radius: 12px; background: white; border: 1px solid #eef1f6; }"
+        "QFrame#ligneNotif[etat=\"nonlue\"] { background: #f4f7ff; border: 1px solid #dfe8ff; }"
+        "QFrame#ligneNotif[etat=\"alerte\"] { background: #fff5f5; border: 1px solid #fbd9d9; }"
+        "QFrame#ligneNotif:hover { background: #eaf0fd; border: 1px solid #c9d8ff; }"
+        "QFrame#separateurNotif { background: #eef1f6; }"
+        "QPushButton#piedNotif { border: none; background: #f8faff; color: #1a5ae8;"
+        "                        font-weight: bold; padding: 13px; }"
+        "QPushButton#piedNotif:hover { background: #eef3ff; }");
+
+    QVBoxLayout *racine = new QVBoxLayout(panneau);
+    racine->setContentsMargins(0, 0, 0, 0);
+    racine->setSpacing(0);
+
+    // ---- en-tête : titre, nombre de nouvelles, « tout lu »
+    QWidget *entete = new QWidget;
+    QHBoxLayout *le = new QHBoxLayout(entete);
+    le->setContentsMargins(18, 16, 14, 12);
+    le->setSpacing(10);
+    QVBoxLayout *titres = new QVBoxLayout;
+    titres->setSpacing(1);
+    QHBoxLayout *ligneTitre = new QHBoxLayout;
+    ligneTitre->setSpacing(8);
+    QLabel *titre = new QLabel("Notifications");
+    titre->setObjectName("titreNotif");
+    ligneTitre->addWidget(titre);
+    if (nonLues > 0) {
+        QLabel *badge = new QLabel(QString("%1 nouvelle%2").arg(nonLues).arg(nonLues > 1 ? "s" : ""));
+        badge->setObjectName("badgeNotif");
+        ligneTitre->addWidget(badge);
+    }
+    ligneTitre->addStretch();
+    titres->addLayout(ligneTitre);
+    QLabel *sousTitre = new QLabel("Gestion des employés · modifications enregistrées");
+    sousTitre->setObjectName("sousTitreNotif");
+    titres->addWidget(sousTitre);
+    le->addLayout(titres, 1);
+    QPushButton *toutLu = new QPushButton("✔  Tout lu");
+    toutLu->setObjectName("lienNotif");
+    toutLu->setCursor(Qt::PointingHandCursor);
+    toutLu->setToolTip("Marquer toutes les notifications comme lues");
+    toutLu->setEnabled(nonLues > 0);
+    connect(toutLu, &QPushButton::clicked, this, [this]() {
+        m_menuAlertesEmp->close();
+        QTimer::singleShot(0, this, [this]() {
+            Notification::marquerToutLu();
+            rafraichirIndicateursEmp();
+        });
+    });
+    le->addWidget(toutLu, 0, Qt::AlignTop);
+    racine->addWidget(entete);
+
+    QFrame *separateur = new QFrame;
+    separateur->setObjectName("separateurNotif");
+    separateur->setFixedHeight(1);
+    racine->addWidget(separateur);
+
+    QVBoxLayout *liste = new QVBoxLayout;
+    liste->setContentsMargins(12, 6, 12, 12);
+    liste->setSpacing(6);
+
+    // ---- alertes de charge (ouvrent l'onglet « Charge de travail » sur l'employé)
+    if (!alertes.isEmpty()) {
+        QLabel *section = new QLabel(QString("ALERTES DE CHARGE  ·  %1").arg(alertes.size()));
+        section->setObjectName("sectionNotif");
+        section->setContentsMargins(4, 8, 0, 2);
+        liste->addWidget(section);
+        for (int i = 0; i < alertes.size(); ++i) {
+            const int id = alertes.at(i).idEmploye;
+            QFrame *ligne = ligneNotificationEmp("⚠️", "#fde5e5", "#d33a3a", "Alerte", alertes.at(i).message,
+                                                 "Cliquez pour voir sa charge", false, true);
+            new ClicEmp(ligne, [this, id]() {
+                m_menuAlertesEmp->close();
+                ui->onglets->setCurrentIndex(2);
+                selectionnerEmploye(id);
+            });
+            liste->addWidget(ligne);
+        }
+    }
+
+    // ---- 8 dernières modifications
+    QLabel *section = new QLabel("ACTIVITÉ RÉCENTE");
+    section->setObjectName("sectionNotif");
+    section->setContentsMargins(4, 8, 0, 2);
+    liste->addWidget(section);
+    const QList<Notification> notifications = Notification::dernieres(8);
+    if (notifications.isEmpty()) {
+        QLabel *vide = new QLabel("🔕\nAucune notification pour le moment\n"
+                                  "Les ajouts, modifications et suppressions apparaîtront ici.");
+        vide->setAlignment(Qt::AlignCenter);
+        vide->setStyleSheet("color:#8a94a8;font-size:9pt;padding:26px 10px;");
+        liste->addWidget(vide);
+    }
+    for (int i = 0; i < notifications.size(); ++i) {
+        const Notification &n = notifications.at(i);
+        QString fond, encre;
+        couleursActionEmp(n.getAction(), &fond, &encre);
+        QFrame *ligne = ligneNotificationEmp(n.icone(), fond, encre, libelleActionEmp(n.getAction()),
+                                             n.getMessage(), n.quand() + "  ·  par " + n.getAuteur(),
+                                             !n.estLue(), false);
+        new ClicEmp(ligne, [this]() {
+            m_menuAlertesEmp->close();
+            afficherHistoriqueEmp();
+        });
+        liste->addWidget(ligne);
+    }
+    racine->addLayout(liste);
+
+    // ---- pied : historique complet
+    QFrame *separateurBas = new QFrame;
+    separateurBas->setObjectName("separateurNotif");
+    separateurBas->setFixedHeight(1);
+    racine->addWidget(separateurBas);
+    QPushButton *historique = new QPushButton("📋   Voir tout l'historique  →");
+    historique->setObjectName("piedNotif");
+    historique->setCursor(Qt::PointingHandCursor);
+    connect(historique, &QPushButton::clicked, this, [this]() {
+        m_menuAlertesEmp->close();
+        QTimer::singleShot(0, this, &HackTime::afficherHistoriqueEmp);
+    });
+    racine->addWidget(historique);
+    return panneau;
+}
+
+// Login du compte connecté : celui saisi sur la page de connexion
+QString HackTime::auteurEmp() const
+{
+    const QString login = ui->EditLoginCompet->text().trimmed();
+    return login.isEmpty() ? QString("inconnu") : login;
+}
+
+// Chaque modification du module est enregistrée dans NOTIFICATION
+void HackTime::notifierEmp(const QString &action, const QString &message)
+{
+    Notification n(action, message, auteurEmp());
+    if (n.ajouter())
+        m_dernierIdNotifEmp = Notification::dernierId();   // déjà affichée : pas de doublon
+    rafraichirIndicateursEmp();
+}
+
+// Toutes les 15 s : une notification enregistrée ailleurs (autre poste, mot de passe
+// réinitialisé...) met la cloche à jour et s'affiche en bas de la page.
+void HackTime::verifierNotificationsEmp()
+{
+    const int dernier = Notification::dernierId();
+    if (dernier <= m_dernierIdNotifEmp)
+        return;
+    m_dernierIdNotifEmp = dernier;
+    rafraichirIndicateursEmp();
+    const QList<Notification> nouvelles = Notification::dernieres(1);
+    if (!nouvelles.isEmpty() && ui->stackedHackTime->currentWidget() == ui->pageEmployes)
+        messageEmp("🔔  " + nouvelles.first().getMessage());
+}
+
+// Historique complet (QTableView + QSqlQueryModel) ; tout passe à « lu »
+void HackTime::afficherHistoriqueEmp()
+{
+    QDialog dialogue(this);
+    dialogue.setWindowTitle("Historique des notifications");
+    dialogue.resize(980, 540);
+    dialogue.setStyleSheet(
+        "QDialog { background: #f6f8fc; }"
+        "QLabel#titreHisto { color: #0f1a38; font-size: 16pt; font-weight: bold; }"
+        "QLabel#sousTitreHisto { color: #5a6782; }"
+        "QTableView { background: white; border: 1px solid #e1e7f2; border-radius: 10px; gridline-color: transparent;"
+        "             alternate-background-color: #f6f8fc; selection-background-color: #e2ebff;"
+        "             selection-color: #0f1a38; color: #0f1a38; }"
+        "QTableView::item { padding: 8px 10px; border-bottom: 1px solid #eef2f8; }"
+        "QHeaderView::section { background: #111b2b; color: white; font-weight: bold; border: none;"
+        "                       padding: 10px; }"
+        "QPushButton { background: #1a5ae8; color: white; border: none; border-radius: 8px;"
+        "              padding: 9px 22px; font-weight: bold; }"
+        "QPushButton:hover { background: #154bc4; }");
+    QVBoxLayout *disposition = new QVBoxLayout(&dialogue);
+    disposition->setContentsMargins(24, 20, 24, 20);
+    disposition->setSpacing(12);
+
+    Notification n;
+    QSqlQueryModel *modele = n.afficher();
+    modele->setParent(&dialogue);
+    const int nonLues = Notification::nombreNonLues();
+    QLabel *titre = new QLabel("📋  Historique des notifications", &dialogue);
+    titre->setObjectName("titreHisto");
+    QLabel *sousTitre = new QLabel(QString("%1 modification(s) enregistrée(s) dans la table NOTIFICATION · %2 non lue(s)")
+                                       .arg(modele->rowCount()).arg(nonLues), &dialogue);
+    sousTitre->setObjectName("sousTitreHisto");
+    disposition->addWidget(titre);
+    disposition->addWidget(sousTitre);
+
+    QTableView *vue = new QTableView(&dialogue);
+    vue->setModel(modele);
+    vue->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    vue->setSelectionBehavior(QAbstractItemView::SelectRows);
+    vue->setAlternatingRowColors(true);
+    vue->setShowGrid(false);
+    vue->verticalHeader()->hide();
+    vue->verticalHeader()->setDefaultSectionSize(38);
+    vue->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    vue->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    vue->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    disposition->addWidget(vue);
+    QPushButton *fermer = new QPushButton("Fermer", &dialogue);
+    fermer->setCursor(Qt::PointingHandCursor);
+    connect(fermer, &QPushButton::clicked, &dialogue, &QDialog::accept);
+    disposition->addWidget(fermer, 0, Qt::AlignRight);
+    dialogue.exec();
+
+    Notification::marquerToutLu();
+    rafraichirIndicateursEmp();
+}
+
+// « Mot de passe oublié ? » : code par e-mail puis nouveau mot de passe (voir motdepasseoublie.cpp)
+void HackTime::motDePasseOublieEmp()
+{
+    MotDePasseOublie dialogue(ui->EditLoginCompet->text().trimmed(), this);
+    if (dialogue.exec() != QDialog::Accepted)
+        return;
+    ui->EditLoginCompet->setText(dialogue.loginReinitialise());
+    ui->EditPWDCompet->clear();
+    ui->lblErrLoginCompet->hide();
+    ui->EditPWDCompet->setFocus();
+    QMessageBox::information(this, "Mot de passe oublié",
+                             "Votre mot de passe a été changé.\nConnectez-vous avec le nouveau mot de passe.");
 }
