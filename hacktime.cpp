@@ -3,15 +3,10 @@
 #include "competition.h"
 #include "employe.h"
 #include "statsemploye.h"
+#include "arduino.h"
+#include "participantui.h"
 
 #include <QAction>
-#include <QHBoxLayout>
-#include <QHeaderView>
-#include <QLabel>
-#include <QMessageBox>
-#include <QRegularExpression>
-#include <QRegularExpressionValidator>
-#include <QTableWidgetItem>
 #include <QDate>
 #include <QEvent>
 #include <QGuiApplication>
@@ -19,6 +14,7 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QScreen>
+#include <QStackedWidget>
 // module Employés
 #include <QActionGroup>
 #include <QComboBox>
@@ -38,6 +34,39 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <QCalendarWidget>
+#include <QDesktopServices>
+#include <QDialog>
+#include <QDir>
+#include <QFont>
+#include <QImage>
+#include <QListWidget>
+#include <QPdfWriter>
+#include <QStandardPaths>
+#include <QTextCharFormat>
+#include <QUrl>
+#include <QColor>
+#include <QCoreApplication>
+#include <QGraphicsOpacityEffect>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QLocale>
+#include <QMessageBox>
+#include <QRegularExpression>
+#include <QRegularExpressionValidator>
+#include <QPainterPath>
+#include <QPropertyAnimation>
+#include <QTableWidgetItem>
+#include <QVariantAnimation>
+#include <cmath>
+#include <functional>
+#include <QLinearGradient>
+#include <QPointer>
+#include <QScrollArea>
+#include <QTime>
 
 // =====================================================================
 // === CONSTRUCTEUR & DESTRUCTEUR ======================================
@@ -46,7 +75,6 @@
 HackTime::HackTime(QWidget *parent)
     : QMainWindow(parent)
     , ui(new Ui::HackTime)
-    , fondLogin(":/images/login_bg.jpg")
 {
     ui->setupUi(this);
 
@@ -55,6 +83,11 @@ HackTime::HackTime(QWidget *parent)
     if (QScreen *ecran = QGuiApplication::primaryScreen())
         taille = taille.boundedTo(ecran->availableGeometry().size() - QSize(20, 50));
     resize(taille);
+
+    // les pages (Compétitions, Ateliers...) ne doivent pas imposer leur largeur minimale à la fenêtre :
+    // sinon la fenêtre dépasse l'écran et la droite des pages est coupée (écran 1536 px, zoom 125 %)
+    for (int i = 0; i < ui->stackedHackTime->count(); ++i)
+        ui->stackedHackTime->widget(i)->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
 
     // ----- navigation : boutons des barres latérales de tous les modules
     // Compétitions
@@ -94,6 +127,24 @@ HackTime::HackTime(QWidget *parent)
     initAtelier();
     initEmploye();
 
+    // déconnexion depuis la page Employés (menu du bouton utilisateur en haut à droite)
+    if (QMenu *menu = ui->boutonUtilisateur->menu()) {
+        menu->addSeparator();
+        connect(menu->addAction("🚪  Se déconnecter"), &QAction::triggered, this, &HackTime::deconnexionComp);
+    }
+    // bouton « Se déconnecter » en bas du menu de chaque gestion
+    for (QBoxLayout *menu : {static_cast<QBoxLayout *>(ui->sidebarLayoutComp), static_cast<QBoxLayout *>(ui->verticalLayout),
+                             static_cast<QBoxLayout *>(ui->sidebarLayoutPart), static_cast<QBoxLayout *>(ui->sidebarLayoutAtelier),
+                             static_cast<QBoxLayout *>(ui->dispositionSidebar)}) {
+        QPushButton *sortir = new QPushButton("🚪  Se déconnecter");
+        sortir->setCursor(Qt::PointingHandCursor);
+        sortir->setStyleSheet("QPushButton { color:#EF4444; font-weight:bold; text-align:left; padding:10px 14px;"
+                              " background:transparent; border:0; } QPushButton:hover { background:rgba(239,68,68,0.12);"
+                              " border-radius:8px; }");
+        connect(sortir, &QPushButton::clicked, this, &HackTime::deconnexionComp);
+        menu->addWidget(sortir);
+    }
+
     allerLogin();
 }
 
@@ -109,36 +160,82 @@ HackTime::~HackTime()
 
 void HackTime::allerLogin()
 {
+    limiterAcces("TOUT");               // à la déconnexion, plus aucune limite
     ui->stackedHackTime->setCurrentWidget(ui->pageLogin);
     setWindowTitle("HackTime - Connexion");
 }
 
+// Accès : chaque compte n'ouvre que SA gestion (colonne ACCES de la table EMPLOYE).
+// "TOUT" = administrateur. Les boutons des autres gestions sont grisés dans tous les menus.
+void HackTime::limiterAcces(const QString &module)
+{
+    accesModule = module.isEmpty() ? QString("TOUT") : module;
+    const QList<QPair<QPushButton *, QString>> boutons = {
+        // menu de la page Compétitions
+        {ui->btnCompetitionsComp, "COMPETITIONS"}, {ui->btnEquipesComp, "EQUIPES"},
+        {ui->btnParticipantsComp, "PARTICIPANTS"}, {ui->btnAtelierComp, "ATELIERS"},
+        {ui->btnEmployesComp, "EMPLOYES"},
+        // menu de la page Équipes
+        {ui->pushButton_2, "COMPETITIONS"}, {ui->pushButton_9, "EQUIPES"},
+        {ui->pushButton_8, "PARTICIPANTS"}, {ui->pushButton_7, "ATELIERS"}, {ui->pushButton_6, "EMPLOYES"},
+        // menu de la page Participants
+        {ui->btnCompetitionsPart, "COMPETITIONS"}, {ui->btnEquipesPart, "EQUIPES"},
+        {ui->btnParticipantsPart, "PARTICIPANTS"}, {ui->btnAtelierPart, "ATELIERS"},
+        {ui->btnEmployesPart, "EMPLOYES"},
+        // menu de la page Ateliers
+        {ui->btnCompetitionsAtelier, "COMPETITIONS"}, {ui->btnEquipesAtelier, "EQUIPES"},
+        {ui->btnParticipantsAtelier, "PARTICIPANTS"}, {ui->btnAtelierAtelier, "ATELIERS"},
+        {ui->btnEmployesAtelier, "EMPLOYES"},
+        // menu de la page Employés
+        {ui->boutonCompetitions, "COMPETITIONS"}, {ui->boutonEquipes, "EQUIPES"},
+        {ui->boutonParticipants, "PARTICIPANTS"}, {ui->boutonAtelier, "ATELIERS"},
+        {ui->boutonEmployes, "EMPLOYES"}};
+    for (const auto &b : boutons) {
+        const bool permis = accesModule == "TOUT" || accesModule == b.second;
+        b.first->setEnabled(permis);
+        b.first->setToolTip(permis ? QString() : QString("Accès refusé : ce compte n'a pas accès à cette gestion"));
+    }
+}
+
+// vrai si la gestion peut être ouverte ; sinon message d'accès refusé
+bool HackTime::accesAutorise(const QString &module)
+{
+    if (accesModule == "TOUT" || accesModule == module) return true;
+    QMessageBox::warning(this, "Accès refusé", "Ce compte n'a pas accès à cette gestion.");
+    return false;
+}
+
 void HackTime::allerCompetitions()
 {
+    if (!accesAutorise("COMPETITIONS")) return;
     ui->stackedHackTime->setCurrentWidget(ui->pageCompetitions);
     setWindowTitle("HackTime - Compétitions");
 }
 
 void HackTime::allerEquipes()
 {
+    if (!accesAutorise("EQUIPES")) return;
     ui->stackedHackTime->setCurrentWidget(ui->pageEquipes);
     setWindowTitle("HackTime - Équipes");
 }
 
 void HackTime::allerParticipants()
 {
+    if (!accesAutorise("PARTICIPANTS")) return;
     ui->stackedHackTime->setCurrentWidget(ui->pageParticipants);
     setWindowTitle("HackTime - Participants");
 }
 
 void HackTime::allerAteliers()
 {
+    if (!accesAutorise("ATELIERS")) return;
     ui->stackedHackTime->setCurrentWidget(ui->pageAteliers);
     setWindowTitle("HackTime - Ateliers");
 }
 
 void HackTime::allerEmployes()
 {
+    if (!accesAutorise("EMPLOYES")) return;
     ui->stackedHackTime->setCurrentWidget(ui->pageEmployes);
     setWindowTitle("HackTime - Employés");
 }
@@ -148,7 +245,228 @@ bool HackTime::eventFilter(QObject *obj, QEvent *ev)
 {
     if (!ui) return false;   // fenêtre en cours de fermeture
 
-    // MODULE COMPETITION : fond de la page de connexion, sans déformation
+    // MODULE COMPETITION
+    if (filtreEvenementsComp(obj, ev)) return true;
+
+    return QMainWindow::eventFilter(obj, ev);
+}
+
+// =====================================================================
+// === MODULE COMPETITION ==============================================
+// =====================================================================
+
+// 💡 Étudiant responsable du module Compétition travaille ici uniquement
+
+void HackTime::initCompetition()
+{
+    initArduinoComp();   // scénario Arduino : borne de suivi
+    fondLogin = QPixmap(":/images/login_bg.jpg");
+    preparerLoginComp();
+    preparerFenetreComp();
+    afficherLoginComp();
+}
+
+// bouton « Se connecter » (page de connexion)
+void HackTime::on_BLoginCompet_clicked()
+{
+    seConnecterComp();
+}
+
+// ----- données fixes et petites fonctions du module (espace de noms CompUI)
+namespace CompUI {
+
+static const int PAR_PAGE = 8;
+
+static const QStringList THEMES = {"Environnement", "Santé", "Éducation", "Ville intelligente",
+                                   "Agriculture", "Intelligence artificielle", "Développement",
+                                   "Finance", "Autre"};
+static const QStringList MODES = {"Présentiel", "En ligne", "Hybride"};
+static const QStringList STATUTS = {"Planifiée", "En cours", "Terminée"};
+static const QStringList SALLES = {"Amphi 1", "Amphi 2", "Salle A", "Salle B",
+                                   "Lab Innovation", "Espace Coworking"};
+
+
+static QString themeIcon(const QString &t)
+{
+    if (t == "Environnement") return "🍃";
+    if (t == "Santé" || t == "Sante") return "❤️";
+    if (t == "Éducation") return "🎓";
+    if (t == "Ville intelligente") return "🏙️";
+    if (t == "Agriculture") return "🌱";
+    if (t == "Intelligence artificielle") return "🤖";
+    if (t == "Développement") return "</>";
+    if (t == "Finance") return "🪙";
+    return "⭐";
+}
+static QString modeIcon(const QString &m)
+{
+    if (m == "En ligne") return "💻";
+    if (m == "Hybride") return "🔀";
+    return "🏢";
+}
+static QString statutBg(const QString &s)
+{
+    if (s == "En cours") return "#DDF3E4";
+    if (s == "Terminée") return "#E5E9F0";
+    return "#DCE9FF";
+}
+static QString statutFg(const QString &s)
+{
+    if (s == "En cours") return "#2E9E5B";
+    if (s == "Terminée") return "#64748B";
+    return "#2563EB";
+}
+static const QStringList VIDE = {"", "", "", ""};   // salle, jury, description, sponsors
+static QString ouTiret(const QString &s) { return s.isEmpty() ? QString("-") : s; }
+
+// le logo clignote doucement, en boucle
+static QPropertyAnimation *clignoter(QWidget *w, QObject *parent)
+{
+    auto *effet = new QGraphicsOpacityEffect(w);
+    w->setGraphicsEffect(effet);
+    auto *anim = new QPropertyAnimation(effet, "opacity", parent);
+    anim->setDuration(1400);
+    anim->setKeyValueAt(0.0, 1.0);
+    anim->setKeyValueAt(0.5, 0.25);
+    anim->setKeyValueAt(1.0, 1.0);
+    anim->setEasingCurve(QEasingCurve::InOutSine);
+    anim->setLoopCount(-1);
+    return anim;
+}
+
+// agrandit / réduit un widget avec une petite animation
+static void animerTaille(QWidget *w, const QSize &cible)
+{
+    auto *anim = new QVariantAnimation(w);
+    anim->setDuration(180);
+    anim->setEasingCurve(QEasingCurve::OutCubic);
+    anim->setStartValue(w->size());
+    anim->setEndValue(cible);
+    QObject::connect(anim, &QVariantAnimation::valueChanged, w,
+                     [w](const QVariant &v) { w->setFixedSize(v.toSize()); });
+    anim->start(QAbstractAnimation::DeleteWhenStopped);
+}
+} // namespace CompUI
+using namespace CompUI;
+
+// ----- LOGIN (page 0)
+void HackTime::preparerLoginComp()
+{
+    // texte d'aide en bleu clair, lisible sur le fond sombre
+    for (QLineEdit *e : {ui->EditLoginCompet, ui->EditPWDCompet}) {
+        QPalette pal = e->palette();
+        pal.setColor(QPalette::PlaceholderText, QColor(170, 192, 235));
+        e->setPalette(pal);
+    }
+
+    // œil dans le mot de passe : afficher / masquer
+    QAction *oeil = ui->EditPWDCompet->addAction(QIcon(":/images/eye_off.png"), QLineEdit::TrailingPosition);
+    oeil->setToolTip("Afficher le mot de passe");
+    connect(oeil, &QAction::triggered, this, [this, oeil]() {
+        const bool cache = ui->EditPWDCompet->echoMode() == QLineEdit::Password;
+        ui->EditPWDCompet->setEchoMode(cache ? QLineEdit::Normal : QLineEdit::Password);
+        oeil->setIcon(QIcon(cache ? ":/images/eye.png" : ":/images/eye_off.png"));
+        oeil->setToolTip(cache ? "Masquer le mot de passe" : "Afficher le mot de passe");
+    });
+
+    // champs et bouton qui s'agrandissent au survol (voir eventFilter)
+    ui->loginFormLayout->setColumnMinimumWidth(1, 400);
+    ui->loginFormLayout->setRowMinimumHeight(0, 52);
+    ui->loginFormLayout->setRowMinimumHeight(1, 52);
+    ui->loginFormLayout->setRowMinimumHeight(4, 58);
+    ui->EditLoginCompet->setFixedSize(360, 46);
+    ui->EditPWDCompet->setFixedSize(360, 46);
+    ui->BLoginCompet->setFixedSize(170, 52);
+    for (QWidget *w : {(QWidget *)ui->EditLoginCompet, (QWidget *)ui->EditPWDCompet,
+                       (QWidget *)ui->BLoginCompet})
+        w->installEventFilter(this);
+
+    // image de fond dessinée dans eventFilter
+    ui->pageLogin->installEventFilter(this);
+    clignotementLoginComp = clignoter(ui->logoLoginCompet, this);
+
+    // Entrée : du nom d'utilisateur au mot de passe, puis connexion
+    connect(ui->EditLoginCompet, &QLineEdit::returnPressed, this, [this]() { ui->EditPWDCompet->setFocus(); });
+    connect(ui->EditPWDCompet, &QLineEdit::returnPressed, ui->BLoginCompet, &QPushButton::click);
+}
+
+void HackTime::afficherLoginComp()
+{
+    ui->EditLoginCompet->clear();
+    ui->EditPWDCompet->clear();
+    ui->EditPWDCompet->setEchoMode(QLineEdit::Password);
+    ui->lblErrLoginCompet->hide();
+    allerLogin();
+    clignotementLoginComp->start();
+    ui->EditLoginCompet->setFocus();
+}
+
+// Connexion : le compte est vérifié dans la table EMPLOYE (LOGIN, MDP) ; le ROLE donne les accès
+//   colonne ACCES : TOUT (administrateur) ou une seule gestion (COMPETITIONS, EQUIPES, PARTICIPANTS, ATELIERS, EMPLOYES)
+void HackTime::seConnecterComp()
+{
+    const QString utilisateur = ui->EditLoginCompet->text().trimmed();
+    const QString mdp = ui->EditPWDCompet->text();
+    if (utilisateur.isEmpty() || mdp.isEmpty()) {
+        ui->lblErrLoginCompet->setText("Saisissez le nom d'utilisateur et le mot de passe.");
+        ui->lblErrLoginCompet->show();
+        return;
+    }
+    // le compte est cherché dans la table EMPLOYE d'Oracle (LOGIN, MDP) ; ACCES donne la gestion permise
+    const QString acces = Competition::accesConnexion(utilisateur, mdp);
+    if (acces.isEmpty()) {          // compte inconnu (ou base non connectée)
+        ui->lblErrLoginCompet->setText("Nom d'utilisateur ou mot de passe incorrect.");
+        ui->lblErrLoginCompet->show();
+        ui->EditPWDCompet->clear();
+        ui->EditPWDCompet->setFocus();
+        return;
+    }
+    limiterAcces(acces);
+    clignotementLoginComp->stop();
+    static_cast<QGraphicsOpacityEffect *>(clignotementLoginComp->targetObject())->setOpacity(1.0);
+
+    // compte d'une autre gestion : on ouvre directement sa page
+    if (acces != "TOUT" && acces != "COMPETITIONS") {
+        ui->lblErrLoginCompet->hide();
+        roleComp.clear();                    // aucun droit sur les compétitions
+        if (acces == "EQUIPES") allerEquipes();
+        else if (acces == "PARTICIPANTS") allerParticipants();
+        else if (acces == "ATELIERS") allerAteliers();
+        else allerEmployes();
+        return;
+    }
+    ui->lblErrLoginCompet->hide();
+    roleComp = "Administrateur";
+    clignotementLoginComp->stop();
+    static_cast<QGraphicsOpacityEffect *>(clignotementLoginComp->targetObject())->setOpacity(1.0);
+
+    ui->adminComp->setText(QString("👤  <b>%1</b>  ▾").arg(acces == "TOUT" ? roleComp : QString("Resp. compétitions")));
+    ui->adminComp->setToolTip("Cliquer pour se déconnecter");
+    ui->cardAddComp->setVisible(true);
+    on_btnClearComp_clicked();
+
+    allerCompetitions();
+    afficherComp();
+    alerteArduinoComp();   // borne : alerte si une compétition commence aujourd'hui
+}
+
+void HackTime::deconnexionComp()
+{
+    if (QMessageBox::question(this, "Déconnexion", "Se déconnecter de HackTime ?") != QMessageBox::Yes)
+        return;
+    roleComp.clear();
+    afficherLoginComp();
+}
+
+bool HackTime::peutModifierComp() const { return roleComp == "Administrateur" || roleComp == "Organisateur"; }
+bool HackTime::peutSupprimerComp() const { return roleComp == "Administrateur"; }
+
+// ----- Événements : fond du login, survol, courbes, clic sur le nom, molette
+bool HackTime::filtreEvenementsComp(QObject *obj, QEvent *ev)
+{
+    if (!ui) return false;   // fenêtre en cours de fermeture
+
+    // fond « circuits » de la page de connexion, sans déformation
     if (obj == ui->pageLogin && ev->type() == QEvent::Paint) {
         QWidget *p = ui->pageLogin;
         const QSize voulue = fondLogin.size().scaled(p->size(), Qt::KeepAspectRatioByExpanding);
@@ -159,193 +477,381 @@ bool HackTime::eventFilter(QObject *obj, QEvent *ev)
                            (p->height() - fondLoginAjuste.height()) / 2, fondLoginAjuste);
         return true;
     }
-    return QMainWindow::eventFilter(obj, ev);
+
+    // champs et bouton du login : plus grands au survol (et pendant la saisie)
+    if (obj == ui->EditLoginCompet || obj == ui->EditPWDCompet || obj == ui->BLoginCompet) {
+        QWidget *w = static_cast<QWidget *>(obj);
+        const bool estBouton = (obj == ui->BLoginCompet);
+        if (ev->type() == QEvent::Enter) w->setProperty("survol", true);
+        if (ev->type() == QEvent::Leave) w->setProperty("survol", false);
+        if (ev->type() == QEvent::Enter || ev->type() == QEvent::Leave
+            || ev->type() == QEvent::FocusIn || ev->type() == QEvent::FocusOut) {
+            const bool grand = w->property("survol").toBool() || (!estBouton && w->hasFocus());
+            const QSize cible = estBouton ? (grand ? QSize(190, 58) : QSize(170, 52))
+                                          : (grand ? QSize(400, 52) : QSize(360, 46));
+            if (w->size() != cible) animerTaille(w, cible);
+        }
+        return false;
+    }
+
+    // courbes des statistiques, dessinées dans le QLabel « statsChart »
+    if (obj == ui->statsChartComp && ev->type() == QEvent::Paint) {
+        dessinerCourbesComp(ui->statsChartComp);
+        return true;
+    }
+    // même graphique, en grand, dans la fenêtre des statistiques
+    if (zoneCourbesStatsComp && obj == zoneCourbesStatsComp && ev->type() == QEvent::Paint) {
+        dessinerCourbesComp(zoneCourbesStatsComp);
+        return true;
+    }
+
+    // clic sur le nom en haut à droite -> déconnexion
+    if (obj == ui->adminComp) {
+        if (ev->type() == QEvent::MouseButtonPress) {
+            deconnexionComp();
+            return true;
+        }
+        return false;
+    }
+
+    // molette sur un champ du formulaire : fait défiler la colonne au lieu de changer la valeur
+    if (ev->type() == QEvent::Wheel && obj->property("bloquerMoletteComp").toBool()) {
+        ev->ignore();
+        return true;
+    }
+    return false;
 }
 
-// =====================================================================
-// === MODULE COMPETITION ==============================================
-// =====================================================================
-
-// 💡 Étudiant responsable du module Compétition travaille ici uniquement
-//    Fonctionnel : CRUD (Ajouter, Afficher, Modifier, Supprimer) sur la table
-//    COMPETITION (+ GERER) avec la classe métier Competition.
-//    Les autres boutons de la page sont seulement affichés.
-
-// libellés affichés dans les listes déroulantes
-static const QStringList THEMES_COMP = {"Environnement", "Santé", "Éducation", "Ville intelligente",
-                                        "Agriculture", "Intelligence artificielle", "Développement",
-                                        "Finance", "Autre"};
-static const QStringList MODES_COMP = {"Présentiel", "En ligne", "Hybride"};
-static const QStringList STATUTS_COMP = {"Planifiée", "En cours", "Terminée"};
-
-static QString couleurFondStatutComp(const QString &s)
+// ----- Mise en place de la page Compétitions (page 1)
+void HackTime::preparerFenetreComp()
 {
-    if (s == "En cours") return "#DDF3E4";
-    if (s == "Terminée") return "#E5E9F0";
-    return "#DCE9FF";
-}
-static QString couleurTexteStatutComp(const QString &s)
-{
-    if (s == "En cours") return "#2E9E5B";
-    if (s == "Terminée") return "#64748B";
-    return "#2563EB";
-}
-
-void HackTime::initCompetition()
-{
-    // ----- page de connexion
-    fondLogin = QPixmap(":/images/login_bg.jpg");
-    ui->pageLogin->installEventFilter(this);          // image de fond (eventFilter)
-    ui->lblErrLoginCompet->hide();
-    QAction *oeil = ui->EditPWDCompet->addAction(QIcon(":/images/eye_off.png"), QLineEdit::TrailingPosition);
-    connect(oeil, &QAction::triggered, this, [this, oeil]() {
-        const bool cache = ui->EditPWDCompet->echoMode() == QLineEdit::Password;
-        ui->EditPWDCompet->setEchoMode(cache ? QLineEdit::Normal : QLineEdit::Password);
-        oeil->setIcon(QIcon(cache ? ":/images/eye.png" : ":/images/eye_off.png"));
-    });
-    connect(ui->EditLoginCompet, &QLineEdit::returnPressed, this, [this]() { ui->EditPWDCompet->setFocus(); });
-    connect(ui->EditPWDCompet, &QLineEdit::returnPressed, ui->BLoginCompet, &QPushButton::click);
-
-    // ----- page Compétitions
     ui->SWCompet->setCurrentIndex(0);
-    ui->adminComp->setText("👤  <b>Administrateur</b>  ▾");
-    ui->aTheme->addItems(THEMES_COMP);
-    ui->aMode->addItems(MODES_COMP);
-    ui->aStatut->addItems(STATUTS_COMP);
-    ui->fStatutComp->addItem("Tous");  ui->fStatutComp->addItems(STATUTS_COMP);
-    ui->fTheme->addItem("Tous");       ui->fTheme->addItems(THEMES_COMP);
-    ui->fDateComp->addItem("Toutes");
-    ui->fSortComp->addItems({"Date début ↑", "Date début ↓", "Date fin ↑", "Date fin ↓", "Nom (A → Z)"});
-    for (QLineEdit *e : {ui->searchComp, ui->topSearchComp})
-        e->setPlaceholderText("Rechercher un nom de compétition");
-    ui->aSalleComp->addItems({"Amphi 1", "Amphi 2", "Salle A", "Salle B", "Lab Innovation", "Espace Coworking"});
-    ui->aConflictComp->hide();
-    ui->aErrComp->hide();
-    ui->pagerBoxComp->hide();
+    ui->adminComp->setCursor(Qt::PointingHandCursor);
+    ui->adminComp->installEventFilter(this);
+    ui->rightScrollComp->viewport()->setAutoFillBackground(false);
+    ui->rightColComp->setAutoFillBackground(false);
+    clignoter(ui->logoComp, this)->start();
+    ui->statsChartComp->setMinimumHeight(180);
+    ui->statsChartComp->installEventFilter(this);
 
-    // nom : lettres seulement (accents, espaces, tirets, apostrophes)
-    ui->aNom->setValidator(new QRegularExpressionValidator(QRegularExpression("[\\p{L} '\\-]{0,100}"), ui->aNom));
-
-    // l'ID existe dans la base mais n'est pas affiché
-    ui->aIdLabelComp->hide();
-    ui->aIdComp->hide();
-    ui->dIdComp->hide();
-
-    // tableau : ID (caché), Nom, Thème, Début, Fin, Mode, Membres max, Statut, Actions
+    // tableau
     QTableWidget *t = ui->tableComp;
     t->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
     t->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-    t->setColumnHidden(0, true);
+    const int largeurs[] = {70, 0, 170, 100, 100, 110, 100, 100, 120};
+    for (int i = 0; i < t->columnCount() && i < 9; ++i)
+        if (largeurs[i]) t->setColumnWidth(i, largeurs[i]);
+    t->setColumnHidden(0, true);   // l'ID reste dans le tableau (pour les actions) mais n'est pas affiché
+    ui->aIdLabelComp->hide();
+    ui->aIdComp->hide();
+    ui->dIdComp->hide();
     connect(t, &QTableWidget::itemSelectionChanged, this, [this]() {
-        const int r = ui->tableComp->currentRow();
-        if (r >= 0 && ui->tableComp->item(r, 0))
-            afficherDetailsComp(ui->tableComp->item(r, 0)->text().toInt());
+        const auto lignes = ui->tableComp->selectionModel()->selectedRows();
+        if (lignes.isEmpty()) return;
+        idSelectionneComp = ui->tableComp->item(lignes.first().row(), 0)->text().toInt();
+        afficherDetailsComp();
+    });
+
+    // MÉTIER : recherche, filtres et tri
+    ui->fStatutComp->addItem("Tous");  ui->fStatutComp->addItems(STATUTS);
+    ui->fTheme->addItem("Tous");   ui->fTheme->addItems(THEMES);
+    ui->fDateComp->addItem("Toutes");
+    ui->fSortComp->addItems({"Date début ↑", "Date début ↓", "Date fin ↑", "Date fin ↓", "Nom (A → Z)"});
+
+    // recherche par nom : texte d'aide en gris
+    for (QLineEdit *e : {ui->searchComp, ui->topSearchComp}) {
+        e->setPlaceholderText("Rechercher un nom de compétition");
+        QPalette pal = e->palette();
+        pal.setColor(QPalette::PlaceholderText, QColor("#94A3B8"));
+        e->setPalette(pal);
+        e->setClearButtonEnabled(true);
+    }
+    // la recherche du haut et celle de la liste écrivent dans le même champ
+    connect(ui->topSearchComp, &QLineEdit::textChanged, ui->searchComp, &QLineEdit::setText);
+    connect(ui->searchComp, &QLineEdit::textChanged, this, [this]() { pageComp = 0; appliquerFiltresComp(); });
+    for (QComboBox *c : {ui->fStatutComp, ui->fTheme, ui->fDateComp, ui->fSortComp})
+        connect(c, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { pageComp = 0; appliquerFiltresComp(); });
+
+    // formulaire d'ajout / de modification
+    ui->aTheme->addItems(THEMES);
+    ui->aMode->addItems(MODES);
+    ui->aStatut->addItems(STATUTS);
+    ui->aSalleComp->addItems(SALLES);
+    ui->aConflictComp->hide();
+    for (QWidget *f : {(QWidget *)ui->aTheme, (QWidget *)ui->aDebut, (QWidget *)ui->aFin,
+                       (QWidget *)ui->aMode, (QWidget *)ui->aMax, (QWidget *)ui->aSalleComp,
+                       (QWidget *)ui->aStatut}) {
+        f->setFocusPolicy(Qt::StrongFocus);
+        f->setProperty("bloquerMoletteComp", true);
+        f->installEventFilter(this);
+    }
+    connect(ui->aNom, &QLineEdit::returnPressed, this, &HackTime::on_btnSaveComp_clicked);
+    // nom : lettres seulement (accents, espaces, tirets et apostrophes acceptés) ; les chiffres ne s'écrivent pas
+    ui->aNom->setValidator(new QRegularExpressionValidator(QRegularExpression("[\\p{L} '\\-]{0,100}"), ui->aNom));
+    connect(ui->aMode, &QComboBox::currentTextChanged, this,
+            [this](const QString &m) { ui->aSalleComp->setEnabled(m != "En ligne"); });
+
+    // MÉTIERS : calendrier, export PDF, export Excel
+    connect(ui->btnCalendar, &QPushButton::clicked, this, &HackTime::ouvrirCalendrierComp);
+    // « Voir les statistiques » : ouvre l'onglet Statistiques
+    ui->btnReports->setText("📊  Voir les statistiques");
+    ui->btnExportPdfComp->setText("🖼️  Affiches PDF");
+    ui->btnExportPdfComp->setToolTip("Affiches PDF des compétitions affichées (une page par compétition)");
+    ui->ongletsComp->setCurrentWidget(ui->ongletListeComp);
+    ui->cardStatutComp->hide();   // les statistiques sont maintenant dans l'onglet « Statistiques »
+    ui->ongletsComp->setStyleSheet(
+        "QTabWidget::pane { border:none; border-top:1px solid #e1e7f2; }"
+        "QTabBar { qproperty-drawBase:0; }"
+        "QTabBar::tab { background:transparent; color:#65708b; padding:10px 16px; font-weight:bold;"
+        "  border:none; border-bottom:3px solid transparent; }"
+        "QTabBar::tab:hover { color:#0f1a38; }"
+        "QTabBar::tab:selected { color:#1a5ae8; border-bottom:3px solid #1a5ae8; }"
+        "QScrollArea, QWidget#contenuStatsComp { background:transparent; }"
+        "QFrame#carteStat { background:#FFFFFF; border:1px solid #DCE5F0; border-radius:12px; }"
+        "QProgressBar { background:#EDF2F9; border:0; border-radius:5px; }");
+    connect(ui->btnReports, &QPushButton::clicked, this, &HackTime::ouvrirStatistiquesComp);
+    connect(ui->btnExportPdfComp, &QPushButton::clicked, this, &HackTime::exporterPdfComp);
+    connect(ui->btnExportExcelComp, &QPushButton::clicked, this, &HackTime::exporterExcelComp);
+
+    // en revenant sur la page Compétitions, la liste des jurys est relue
+    // (des employés JURY ont pu être ajoutés dans le module Employés)
+    connect(ui->stackedHackTime, &QStackedWidget::currentChanged, this, [this]() {
+        if (ui->stackedHackTime->currentWidget() != ui->pageCompetitions || roleComp.isEmpty()) return;
+        const QVariant choisi = ui->aJury->currentData();
+        QSignalBlocker bloque(ui->aJury);
+        ui->aJury->clear();
+        for (const auto &j : Competition::listerJurys())
+            ui->aJury->addItem(j.second, j.first);          // texte = nom, donnée = ID_EMPLOYE
+        ui->aJury->setCurrentIndex(ui->aJury->findData(choisi));
     });
 
     on_btnClearComp_clicked();
 }
 
-// ---------------------------------------------------------------- Connexion
-// aucune vérification : n'importe quel nom et mot de passe ouvrent l'application
-void HackTime::on_BLoginCompet_clicked()
-{
-    allerCompetitions();
-    afficherComp();
-}
-
-// ---------------------------------------------------------------- AFFICHER
+// ----- AFFICHER (lecture dans la base)
 void HackTime::afficherComp()
 {
-    listeComp = Competition::lister();          // SELECT dans la table COMPETITION
-    QTableWidget *t = ui->tableComp;
-    t->clearContents();
-    t->setRowCount(listeComp.size());
-    int enCours = 0, planifiees = 0, terminees = 0, places = 0;
-    for (int r = 0; r < listeComp.size(); ++r) {
-        const Competition &c = listeComp.at(r);
-        t->setItem(r, 0, new QTableWidgetItem(QString::number(c.getId())));
-        t->setItem(r, 1, new QTableWidgetItem(c.getNom()));
-        t->setItem(r, 2, new QTableWidgetItem(c.getTheme()));
-        t->setItem(r, 3, new QTableWidgetItem(c.getDateDebut().toString("dd/MM/yyyy")));
-        t->setItem(r, 4, new QTableWidgetItem(c.getDateFin().toString("dd/MM/yyyy")));
-        t->setItem(r, 5, new QTableWidgetItem(c.getMode()));
-        QTableWidgetItem *max = new QTableWidgetItem(QString::number(c.getNbMaxMembres()));
-        max->setTextAlignment(Qt::AlignCenter);
-        t->setItem(r, 6, max);
-
-        // statut en badge de couleur
-        QLabel *badge = new QLabel(c.getStatut());
-        badge->setAlignment(Qt::AlignCenter);
-        badge->setStyleSheet(QString("background:%1;color:%2;border-radius:11px;padding:3px 12px;font-size:12px;")
-                                 .arg(couleurFondStatutComp(c.getStatut()), couleurTexteStatutComp(c.getStatut())));
-        t->setCellWidget(r, 7, badge);
-
-        // ✏️ modifier   🗑️ supprimer
-        QWidget *actions = new QWidget;
-        QHBoxLayout *l = new QHBoxLayout(actions);
-        l->setContentsMargins(0, 0, 0, 0);
-        QPushButton *modif = new QPushButton("✏️"), *suppr = new QPushButton("🗑️");
-        modif->setObjectName("act");
-        suppr->setObjectName("act");
-        modif->setToolTip("Modifier");
-        suppr->setToolTip("Supprimer");
-        l->addWidget(modif);
-        l->addWidget(suppr);
-        const int id = c.getId();
-        connect(modif, &QPushButton::clicked, this, [this, id]() { chargerFormulaireComp(id); });
-        connect(suppr, &QPushButton::clicked, this, [this, id]() { supprimerComp(id); });
-        t->setCellWidget(r, 8, actions);
-
-        places += c.getNbMaxMembres();
-        if (c.getStatut() == "En cours") ++enCours;
-        else if (c.getStatut() == "Terminée") ++terminees;
-        else ++planifiees;
+    // liste déroulante « Jury » : les employés de rôle JURY (table EMPLOYE)
+    {
+        const QVariant choisi = ui->aJury->currentData();
+        QSignalBlocker bloque(ui->aJury);
+        ui->aJury->clear();
+        for (const auto &j : Competition::listerJurys())
+            ui->aJury->addItem(j.second, j.first);          // texte = nom, donnée = ID_EMPLOYE
+        ui->aJury->setCurrentIndex(ui->aJury->findData(choisi));
     }
-    ui->footerComp->setText(QString("%1 compétition(s)").arg(listeComp.size()));
 
-    // chiffres affichés (lecture seule)
-    ui->kpiTotalComp->setText(QString::number(listeComp.size()));
-    ui->kpiEquipes->setText(QString::number(places));
-    ui->kpiPart->setText(QString::number(places * 4));
-    ui->kpiCours->setText(QString::number(enCours));
-    ui->legCoursComp->setText(QString::number(enCours));
-    ui->legPlanifiee->setText(QString::number(planifiees));
-    ui->legTerminee->setText(QString::number(terminees));
-
-    if (listeComp.isEmpty()) afficherDetailsComp(0);
-    else t->selectRow(0);
+    listeComp = Competition::lister();
+    chargerInfosComp();
+    if (indexDeComp(idSelectionneComp) < 0)
+        idSelectionneComp = listeComp.isEmpty() ? 0 : listeComp.first().getId();
+    remplirAnneesComp();
+    appliquerFiltresComp();
+    mettreAJourStatistiquesComp();
+    afficherDetailsComp();
 }
 
-void HackTime::afficherDetailsComp(int id)
+// ----- MÉTIER : recherche, filtres et tri
+// garde dans « filtree » les compétitions qui correspondent à la recherche
+// et aux filtres, triées selon « Trier par », puis remplit le tableau
+void HackTime::appliquerFiltresComp()
 {
+    const QString recherche = ui->searchComp->text().trimmed().toLower();
+    const QString statut = ui->fStatutComp->currentText();
+    const QString theme = ui->fTheme->currentText();
+    const QString annee = ui->fDateComp->currentText();
+
+    filtreeComp.clear();
     for (const Competition &c : listeComp) {
-        if (c.getId() != id) continue;
-        ui->dNomComp->setText(c.getNom());
-        ui->dBadgeComp->setText(c.getStatut());
-        ui->dBadgeComp->setStyleSheet(QString("background:%1;color:%2;border-radius:10px;padding:2px 10px;font-size:11px;")
-                                          .arg(couleurFondStatutComp(c.getStatut()), couleurTexteStatutComp(c.getStatut())));
-        ui->dTheme->setText(c.getTheme());
-        ui->dDebut->setText(c.getDateDebut().toString("dd/MM/yyyy"));
-        ui->dFin->setText(c.getDateFin().toString("dd/MM/yyyy"));
-        ui->dMode->setText(c.getMode());
-        ui->dMax->setText(QString::number(c.getNbMaxMembres()));
-        return;
+        // recherche : uniquement dans le nom de la compétition
+        if (!recherche.isEmpty() && !c.getNom().toLower().contains(recherche)) continue;
+        if (statut != "Tous" && c.getStatut() != statut) continue;
+        if (theme != "Tous" && c.getTheme() != theme) continue;
+        if (annee != "Toutes" && QString::number(c.getDateDebut().year()) != annee) continue;
+        filtreeComp.append(c);
     }
-    ui->dNomComp->setText("Aucune sélection");
-    ui->dBadgeComp->clear();
-    ui->dBadgeComp->setStyleSheet("");
-    for (QLabel *v : {ui->dTheme, ui->dDebut, ui->dFin, ui->dMode, ui->dMax})
-        v->setText("-");
+
+    const int tri = ui->fSortComp->currentIndex();
+    std::stable_sort(filtreeComp.begin(), filtreeComp.end(), [tri](const Competition &a, const Competition &b) {
+        switch (tri) {
+        case 0: return a.getDateDebut() < b.getDateDebut();   // Date début ↑
+        case 1: return a.getDateDebut() > b.getDateDebut();   // Date début ↓
+        case 2: return a.getDateFin() < b.getDateFin();       // Date fin ↑
+        case 3: return a.getDateFin() > b.getDateFin();       // Date fin ↓
+        default: return a.getNom().localeAwareCompare(b.getNom()) < 0;   // Nom (A → Z)
+        }
+    });
+
+    const int nbPages = std::max(1, (int(filtreeComp.size()) + PAR_PAGE - 1) / PAR_PAGE);
+    pageComp = std::max(0, std::min(pageComp, nbPages - 1));
+
+    // la carte « Détails » suit le résultat : rien si aucun nom ne correspond
+    bool visible = false;
+    for (const Competition &c : filtreeComp)
+        if (c.getId() == idSelectionneComp) visible = true;
+    if (!visible) idSelectionneComp = filtreeComp.isEmpty() ? 0 : filtreeComp.first().getId();
+    remplirTableauComp();
+    afficherDetailsComp();
 }
 
-// ---------------------------------------------------------------- AJOUTER / MODIFIER
+// filtre « Année » : les années de début présentes dans la base
+void HackTime::remplirAnneesComp()
+{
+    const QString actuelle = ui->fDateComp->currentText();
+    QStringList annees;
+    for (const Competition &c : listeComp) {
+        const QString a = QString::number(c.getDateDebut().year());
+        if (!annees.contains(a)) annees << a;
+    }
+    annees.sort();
+    QSignalBlocker bloque(ui->fDateComp);
+    ui->fDateComp->clear();
+    ui->fDateComp->addItem("Toutes");
+    ui->fDateComp->addItems(annees);
+    const int i = ui->fDateComp->findText(actuelle);
+    ui->fDateComp->setCurrentIndex(i >= 0 ? i : 0);
+}
+
+// remet la recherche et les filtres à zéro (après un ajout)
+void HackTime::reinitialiserFiltresComp()
+{
+    QSignalBlocker b1(ui->searchComp), b2(ui->topSearchComp), b3(ui->fStatutComp), b4(ui->fTheme), b5(ui->fDateComp);
+    ui->searchComp->clear();
+    ui->topSearchComp->clear();
+    ui->fStatutComp->setCurrentIndex(0);
+    ui->fTheme->setCurrentIndex(0);
+    ui->fDateComp->setCurrentIndex(0);
+}
+
+void HackTime::remplirTableauComp()
+{
+    const int nbPages = std::max(1, (int(filtreeComp.size()) + PAR_PAGE - 1) / PAR_PAGE);
+    const int debut = pageComp * PAR_PAGE;
+    const int nb = std::max(0, std::min(PAR_PAGE, int(filtreeComp.size()) - debut));
+
+    QTableWidget *t = ui->tableComp;
+    {
+        QSignalBlocker bloque(t);
+        t->clearContents();
+        t->setRowCount(nb);
+        for (int r = 0; r < nb; ++r) {
+            const Competition &c = filtreeComp.at(debut + r);
+            auto cellule = [](const QString &texte, bool centre = false) {
+                QTableWidgetItem *it = new QTableWidgetItem(texte);
+                if (centre) it->setTextAlignment(Qt::AlignCenter);
+                return it;
+            };
+            QTableWidgetItem *idItem = cellule(QString::number(c.getId()));
+            idItem->setForeground(QColor("#1665E8"));
+            t->setItem(r, 0, idItem);
+            t->setItem(r, 1, cellule(c.getNom()));
+            t->setItem(r, 2, cellule(themeIcon(c.getTheme()) + "  " + c.getTheme()));
+            t->setItem(r, 3, cellule(c.getDateDebut().toString("dd/MM/yyyy")));
+            t->setItem(r, 4, cellule(c.getDateFin().toString("dd/MM/yyyy")));
+            t->setItem(r, 5, cellule(modeIcon(c.getMode()) + "  " + c.getMode()));
+            t->setItem(r, 6, cellule(QString::number(c.getNbMaxMembres()), true));
+            t->setCellWidget(r, 7, creerBadgeComp(c.getStatut()));
+            t->setCellWidget(r, 8, creerActionsComp(c.getId()));
+            if (c.getId() == idSelectionneComp) t->selectRow(r);
+        }
+    }
+    const int total = int(filtreeComp.size());
+    ui->footerComp->setText(QString("Affichage de %1 à %2 sur %3 compétitions")
+                            .arg(total ? debut + 1 : 0).arg(debut + nb).arg(total));
+    construirePagesComp(nbPages);
+}
+
+// boutons ‹ 1 2 3 › sous le tableau
+void HackTime::construirePagesComp(int nbPages)
+{
+    while (QLayoutItem *it = ui->pagerLayoutComp->takeAt(0)) {
+        if (QWidget *w = it->widget()) { w->hide(); w->deleteLater(); }
+        delete it;
+    }
+    auto aller = [this](int p) { pageComp = p; remplirTableauComp(); };
+    QPushButton *prec = new QPushButton("‹");
+    prec->setObjectName("page");
+    prec->setEnabled(pageComp > 0);
+    connect(prec, &QPushButton::clicked, this, [this, aller]() { aller(pageComp - 1); });
+    ui->pagerLayoutComp->addWidget(prec);
+    for (int p = 0; p < nbPages; ++p) {
+        QPushButton *b = new QPushButton(QString::number(p + 1));
+        b->setObjectName(p == pageComp ? "pageOn" : "page");
+        connect(b, &QPushButton::clicked, this, [aller, p]() { aller(p); });
+        ui->pagerLayoutComp->addWidget(b);
+    }
+    QPushButton *suiv = new QPushButton("›");
+    suiv->setObjectName("page");
+    suiv->setEnabled(pageComp < nbPages - 1);
+    connect(suiv, &QPushButton::clicked, this, [this, aller]() { aller(pageComp + 1); });
+    ui->pagerLayoutComp->addWidget(suiv);
+}
+
+QWidget *HackTime::creerBadgeComp(const QString &statut)
+{
+    QLabel *lab = new QLabel(statut);
+    lab->setAlignment(Qt::AlignCenter);
+    lab->setStyleSheet(QString("background:%1;color:%2;border-radius:11px;padding:3px 12px;"
+                               "font-size:12px;").arg(statutBg(statut), statutFg(statut)));
+    QWidget *w = new QWidget;
+    QHBoxLayout *l = new QHBoxLayout(w);
+    l->setContentsMargins(4, 0, 4, 0);
+    l->addWidget(lab);
+    return w;
+}
+
+// 👁 voir   ✏️ modifier   🗑️ supprimer
+QWidget *HackTime::creerActionsComp(int id)
+{
+    QWidget *w = new QWidget;
+    QHBoxLayout *l = new QHBoxLayout(w);
+    l->setContentsMargins(0, 0, 0, 0);
+    l->setSpacing(2);
+    QPushButton *voir = new QPushButton("👁"), *modif = new QPushButton("✏️"), *suppr = new QPushButton("🗑️");
+    voir->setToolTip("Voir les détails");
+    modif->setToolTip("Modifier");
+    suppr->setToolTip("Supprimer");
+    for (QPushButton *b : {voir, modif, suppr}) {
+        b->setObjectName("act");
+        b->setCursor(Qt::PointingHandCursor);
+        l->addWidget(b);
+    }
+    modif->setVisible(peutModifierComp());    // le jury ne modifie pas
+    suppr->setVisible(peutSupprimerComp());   // seul l'administrateur supprime
+    connect(voir, &QPushButton::clicked, this, [this, id]() {
+        idSelectionneComp = id;
+        afficherDetailsComp();
+    });
+    connect(modif, &QPushButton::clicked, this, [this, id]() { chargerFormulaireComp(id); });
+    connect(suppr, &QPushButton::clicked, this, [this, id]() { supprimerComp(id); });
+    return w;
+}
+
+int HackTime::indexDeComp(int id) const
+{
+    for (int i = 0; i < listeComp.size(); ++i)
+        if (listeComp.at(i).getId() == id) return i;
+    return -1;
+}
+
+// ----- AJOUTER / MODIFIER (formulaire de la colonne droite)
+Competition HackTime::lireFormulaireComp() const
+{
+    Competition c(ui->aNom->text(), ui->aTheme->currentText(), ui->aDebut->date(),
+                  ui->aFin->date(), ui->aMax->value(), ui->aStatut->currentText(),
+                  ui->aMode->currentText());
+    c.setId(idEnModificationComp);
+    c.setIdJury(ui->aJury->currentData().toInt());   // colonne ID_JURY dans Oracle
+    if (c.getIdJury() > 0) c.setNomJury(ui->aJury->currentText());   // pour l'affiche
+    return c;
+}
+
 void HackTime::on_btnSaveComp_clicked()
 {
-    Competition c(ui->aNom->text(), ui->aTheme->currentText(), ui->aDebut->date(), ui->aFin->date(),
-                  ui->aMax->value(), ui->aStatut->currentText(), ui->aMode->currentText());
-    c.setId(idEnModificationComp);
-
-    const QString erreur = c.verifier();      // contrôle de saisie (nom unique, lettres, dates…)
+    if (!peutModifierComp()) return;
+    Competition c = lireFormulaireComp();
+    const QString erreur = c.verifier();
     if (!erreur.isEmpty()) {
         ui->aErrComp->setText(erreur);
         ui->aErrComp->show();
@@ -354,16 +860,35 @@ void HackTime::on_btnSaveComp_clicked()
     ui->aErrComp->hide();
 
     const bool ajout = (idEnModificationComp == 0);
-    const bool ok = ajout ? c.ajouter() : c.modifier();     // INSERT ou UPDATE
+    const bool ok = ajout ? c.ajouter() : c.modifier();   // CRUD dans la base Oracle
     if (!ok) {
-        QMessageBox::critical(this, ajout ? "Ajouter" : "Modifier",
-                              "Opération impossible :\n" + Competition::derniereErreur());
+        QMessageBox::critical(this, ajout ? "Ajout" : "Modification",
+                              (ajout ? "La compétition n'a pas été ajoutée :\n"
+                                     : "La compétition n'a pas été modifiée :\n")
+                                  + Competition::derniereErreur());
         return;
     }
-    QMessageBox::information(this, ajout ? "Ajouter" : "Modifier",
-                             ajout ? "Compétition ajoutée." : "Compétition modifiée.");
+
+    // informations de l'interface (pas dans la table COMPETITION)
+    QStringList noms;
+    for (const QString &s : ui->aSponsors->text().split(',', Qt::SkipEmptyParts))
+        if (!s.simplified().isEmpty()) noms << s.simplified();
+    infosComp[c.getId()] = {c.getMode() == "En ligne" ? QString() : ui->aSalleComp->currentText().simplified(),
+                        QString(),   // le jury est enregistré dans Oracle (ID_JURY)
+                        ui->aDescription->toPlainText().trimmed(), noms.join(", ")};
+    enregistrerInfosComp();
+
+    QMessageBox::information(this, ajout ? "Ajout" : "Modification",
+                             QString("Compétition « %1 » %2.").arg(c.getNom(), ajout ? "ajoutée" : "modifiée"));
+    idSelectionneComp = c.getId();
     on_btnClearComp_clicked();
+    if (ajout) reinitialiserFiltresComp();   // la nouvelle compétition doit être visible
     afficherComp();
+    if (ajout) {   // aller à la page du nouvel élément
+        for (int i = 0; i < filtreeComp.size(); ++i)
+            if (filtreeComp.at(i).getId() == idSelectionneComp) pageComp = i / PAR_PAGE;
+        remplirTableauComp();
+    }
 }
 
 void HackTime::on_btnClearComp_clicked()
@@ -371,6 +896,7 @@ void HackTime::on_btnClearComp_clicked()
     idEnModificationComp = 0;
     ui->lblAddComp->setText("Ajouter une compétition");
     ui->btnSaveComp->setText("Enregistrer");
+    ui->aIdComp->setText("Auto");
     ui->aNom->clear();
     ui->aTheme->setCurrentIndex(0);
     ui->aDebut->setDate(QDate::currentDate());
@@ -378,43 +904,1123 @@ void HackTime::on_btnClearComp_clicked()
     ui->aMode->setCurrentIndex(0);
     ui->aMax->setValue(5);
     ui->aStatut->setCurrentIndex(0);
+    ui->aSalleComp->setCurrentIndex(-1);
+    ui->aJury->setCurrentIndex(-1);
+    ui->aDescription->clear();
+    ui->aSponsors->clear();
     ui->aErrComp->hide();
 }
 
-// ✏️ : la compétition est chargée dans le formulaire, le bouton devient « Modifier »
 void HackTime::chargerFormulaireComp(int id)
 {
-    for (const Competition &c : listeComp) {
-        if (c.getId() != id) continue;
-        idEnModificationComp = id;
-        ui->lblAddComp->setText("Modifier la compétition");
-        ui->btnSaveComp->setText("Modifier");
-        ui->aNom->setText(c.getNom());
-        ui->aTheme->setCurrentText(c.getTheme());
-        ui->aDebut->setDate(c.getDateDebut());
-        ui->aFin->setDate(c.getDateFin());
-        ui->aMode->setCurrentText(c.getMode());
-        ui->aMax->setValue(c.getNbMaxMembres());
-        ui->aStatut->setCurrentText(c.getStatut());
-        ui->aErrComp->hide();
-        ui->rightScrollComp->ensureWidgetVisible(ui->cardAddComp);
-        ui->aNom->setFocus();
+    const int i = indexDeComp(id);
+    if (i < 0 || !peutModifierComp()) return;
+    const Competition &c = listeComp.at(i);
+    const QStringList x = infosComp.value(id, VIDE);
+
+    idEnModificationComp = id;
+    idSelectionneComp = id;
+    ui->lblAddComp->setText("Modifier la compétition");
+    ui->btnSaveComp->setText("Modifier");
+    ui->aIdComp->setText(QString::number(id));
+    ui->aNom->setText(c.getNom());
+    ui->aTheme->setCurrentText(c.getTheme());
+    ui->aDebut->setDate(c.getDateDebut());
+    ui->aFin->setDate(c.getDateFin());
+    ui->aMode->setCurrentText(c.getMode());
+    ui->aMax->setValue(c.getNbMaxMembres());
+    ui->aStatut->setCurrentText(c.getStatut());
+    ui->aSalleComp->setCurrentText(x.value(0));
+    // jury : l'employé ID_JURY lu dans Oracle
+    ui->aJury->setCurrentIndex(ui->aJury->findData(c.getIdJury()));
+    ui->aDescription->setPlainText(x.value(2));
+    ui->aSponsors->setText(x.value(3));
+    ui->aErrComp->hide();
+    afficherDetailsComp();
+    ui->rightScrollComp->ensureWidgetVisible(ui->cardAddComp);
+    ui->aNom->setFocus();
+}
+
+// ----- SUPPRIMER
+void HackTime::supprimerComp(int id)
+{
+    const int i = indexDeComp(id);
+    if (i < 0 || !peutSupprimerComp()) return;
+    const auto rep = QMessageBox::question(this, "Supprimer",
+                                           QString("Supprimer la compétition « %1 » ?").arg(listeComp.at(i).getNom()));
+    if (rep != QMessageBox::Yes) return;
+    if (!Competition::supprimer(id)) {   // CRUD dans la base Oracle
+        QMessageBox::critical(this, "Supprimer", "La compétition n'a pas été supprimée :\n"
+                                                     + Competition::derniereErreur());
         return;
+    }
+    infosComp.remove(id);
+    enregistrerInfosComp();
+    if (idEnModificationComp == id) on_btnClearComp_clicked();
+    afficherComp();
+}
+
+// ----- Informations de l'interface (salle, jury, description, sponsors)
+static QString cheminInfos()
+{
+    return QCoreApplication::applicationDirPath() + "/competitions_extra.json";
+}
+
+void HackTime::chargerInfosComp()
+{
+    infosComp.clear();
+    QFile f(cheminInfos());
+    if (!f.open(QIODevice::ReadOnly)) return;
+    const QJsonObject tout = QJsonDocument::fromJson(f.readAll()).object();
+    for (auto it = tout.begin(); it != tout.end(); ++it) {
+        const QJsonObject o = it.value().toObject();
+        infosComp[it.key().toInt()] = {o.value("salle").toString(), o.value("jury").toString(),
+                                   o.value("description").toString(), o.value("sponsors").toString()};
     }
 }
 
-// ---------------------------------------------------------------- SUPPRIMER
-void HackTime::supprimerComp(int id)
+void HackTime::enregistrerInfosComp()
 {
-    if (QMessageBox::question(this, "Supprimer", "Supprimer cette compétition ?") != QMessageBox::Yes)
-        return;
-    if (!Competition::supprimer(id)) {           // DELETE (GERER suit par ON DELETE CASCADE)
-        QMessageBox::critical(this, "Supprimer", "Suppression impossible :\n" + Competition::derniereErreur());
+    QJsonObject tout;
+    for (auto it = infosComp.cbegin(); it != infosComp.cend(); ++it) {
+        QJsonObject o;
+        o["salle"] = it.value().value(0);
+        o["jury"] = it.value().value(1);
+        o["description"] = it.value().value(2);
+        o["sponsors"] = it.value().value(3);
+        tout[QString::number(it.key())] = o;
+    }
+    QFile f(cheminInfos());
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        f.write(QJsonDocument(tout).toJson());
+}
+
+// ----- Affichage seulement : détails, chiffres, statistiques
+void HackTime::afficherDetailsComp()
+{
+    const int i = indexDeComp(idSelectionneComp);
+    if (i < 0) {
+        ui->dIcoComp->setText("🏆");
+        ui->dNomComp->setText("Aucune sélection");
+        ui->dIdComp->clear();
+        ui->dBadgeComp->clear();
+        ui->dBadgeComp->setStyleSheet("");
+        for (QLabel *v : {ui->dTheme, ui->dDebut, ui->dFin, ui->dMode, ui->dMax, ui->dSalleComp,
+                          ui->dJury, ui->dDescription, ui->dSponsors})
+            v->setText("-");
         return;
     }
-    if (idEnModificationComp == id) on_btnClearComp_clicked();
-    QMessageBox::information(this, "Supprimer", "Compétition supprimée.");
-    afficherComp();
+    const Competition &c = listeComp.at(i);
+    const QStringList x = infosComp.value(c.getId(), VIDE);
+    QLocale fr(QLocale::French);
+    ui->dIcoComp->setText(themeIcon(c.getTheme()));
+    ui->dNomComp->setText(c.getNom());
+    ui->dIdComp->setText("ID : " + QString::number(c.getId()));
+    ui->dBadgeComp->setText(c.getStatut());
+    ui->dBadgeComp->setStyleSheet(QString("background:%1;color:%2;border-radius:10px;padding:2px 10px;"
+                                      "font-size:11px;").arg(statutBg(c.getStatut()), statutFg(c.getStatut())));
+    ui->dTheme->setText(c.getTheme());
+    ui->dDebut->setText(fr.toString(c.getDateDebut(), "d MMMM yyyy"));
+    ui->dFin->setText(fr.toString(c.getDateFin(), "d MMMM yyyy"));
+    ui->dMode->setText(modeIcon(c.getMode()) + "  " + c.getMode());
+    ui->dMax->setText(QString::number(c.getNbMaxMembres()));
+    ui->dSalleComp->setText(c.getMode() == "En ligne" ? QString("En ligne (pas de salle)") : ouTiret(x.value(0)));
+    ui->dJury->setText(ouTiret(c.getNomJury()));
+    ui->dDescription->setText(ouTiret(x.value(2)));
+    ui->dSponsors->setText(ouTiret(x.value(3)));
+}
+
+void HackTime::on_btnDetailsComp_clicked()
+{
+    const int i = indexDeComp(idSelectionneComp);
+    if (i < 0) return;
+    const Competition &c = listeComp.at(i);
+    const QStringList x = infosComp.value(c.getId(), VIDE);
+    QMessageBox::information(this, c.getNom(),
+        QString("Thème : %1\nDébut : %2\nFin : %3\nMode : %4\nMembres max : %5\nStatut : %6")
+                .arg(c.getTheme(), c.getDateDebut().toString("dd/MM/yyyy"),
+                     c.getDateFin().toString("dd/MM/yyyy"), c.getMode())
+                .arg(c.getNbMaxMembres()).arg(c.getStatut())
+            + QString("\nSalle : %1\nJury : %2\nSponsors : %3\n\n%4")
+                  .arg(ouTiret(x.value(0)), ouTiret(c.getNomJury()), ouTiret(x.value(3)), x.value(2)));
+}
+
+void HackTime::mettreAJourStatistiquesComp()
+{
+    const int total = int(listeComp.size());
+    int equipes = 0;
+    QMap<QString, int> parStatut, parTheme;
+    QDate premier, dernier;
+    for (const Competition &c : listeComp) {
+        equipes += c.getNbMaxMembres();
+        parStatut[c.getStatut()]++;
+        parTheme[c.getTheme()]++;
+        const QDate d = c.getDateDebut();
+        if (!d.isValid()) continue;
+        if (!premier.isValid() || d < premier) premier = d;
+        if (!dernier.isValid() || d > dernier) dernier = d;
+    }
+    ui->kpiTotalComp->setText(QString::number(total));
+    ui->kpiEquipes->setText(QString::number(equipes));
+    // participants : nombre réel (gestion Participants) ; sinon estimation de 4 membres par équipe
+    int nbParticipants = equipes * 4;
+    QSqlQuery qPart("SELECT COUNT(*) FROM participant");
+    if (qPart.next() && qPart.value(0).toInt() > 0) nbParticipants = qPart.value(0).toInt();
+    ui->kpiPart->setText(QString::number(nbParticipants));
+    ui->kpiCours->setText(QString::number(parStatut.value("En cours")));
+
+    // courbes : une valeur par mois de début
+    moisComp.clear();
+    equipesParMoisComp.clear();
+    participantsParMoisComp.clear();
+    if (premier.isValid()) {
+        QLocale fr(QLocale::French);
+        for (QDate m(premier.year(), premier.month(), 1); m <= dernier; m = m.addMonths(1)) {
+            int n = 0;
+            for (const Competition &c : listeComp)
+                if (c.getDateDebut().year() == m.year() && c.getDateDebut().month() == m.month())
+                    n += c.getNbMaxMembres();
+            moisComp << fr.toString(m, "MMM yy");
+            equipesParMoisComp << n;
+            participantsParMoisComp << n * 4;
+        }
+    }
+    ui->statsChartComp->setText(QString());
+    ui->statsChartComp->update();
+    remplirOngletStatsComp();   // l'onglet « Statistiques » suit les données
+    envoyerArduinoComp(false);  // la borne Arduino suit aussi
+
+    const int faites = parStatut.value("En cours") + parStatut.value("Terminée");
+    ui->lblTaux->setText(QString("<b>Taux de participation : %1 %</b>  (compétitions en cours ou terminées)")
+                             .arg(total ? qRound(100.0 * faites / total) : 0));
+    ui->legCoursComp->setText(QString::number(parStatut.value("En cours")));
+    ui->legPlanifiee->setText(QString::number(parStatut.value("Planifiée")));
+    ui->legTerminee->setText(QString::number(parStatut.value("Terminée")));
+
+    // une barre par thème, du plus fréquent au moins fréquent
+    QList<QPair<int, QString>> themes;
+    for (auto it = parTheme.cbegin(); it != parTheme.cend(); ++it) themes.append({it.value(), it.key()});
+    std::sort(themes.begin(), themes.end(), [](const QPair<int, QString> &a, const QPair<int, QString> &b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    while (QLayoutItem *it = ui->themesLayout->takeAt(0)) {
+        if (QWidget *w = it->widget()) { w->hide(); w->deleteLater(); }
+        delete it;
+    }
+    for (const auto &t : themes) {
+        QWidget *ligne = new QWidget;
+        QHBoxLayout *l = new QHBoxLayout(ligne);
+        l->setContentsMargins(0, 0, 0, 0);
+        QLabel *nom = new QLabel(themeIcon(t.second) + "  " + t.second);
+        nom->setMinimumWidth(150);
+        QProgressBar *barre = new QProgressBar;
+        barre->setObjectName("themeBar");
+        barre->setRange(0, qMax(1, total));
+        barre->setValue(t.first);
+        barre->setTextVisible(false);
+        barre->setFixedHeight(8);
+        QLabel *nb = new QLabel(QString::number(t.first));
+        nb->setMinimumWidth(20);
+        nb->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        l->addWidget(nom);
+        l->addWidget(barre, 1);
+        l->addWidget(nb);
+        ui->themesLayout->addWidget(ligne);
+    }
+}
+
+// deux courbes (équipes, participants estimés), un point par mois
+void HackTime::dessinerCourbesComp(QWidget *zone)
+{
+    QPainter p(zone);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QColor grille("#E5EAF3"), axe("#94A3B8"), gris("#64748B");
+    const QStringList noms = {"Équipes", "Participants (estimés)"};
+    const QList<QColor> couleurs = {QColor("#2563EB"), QColor("#FF6B00")};
+    const QVector<QVector<double>> series = {equipesParMoisComp, participantsParMoisComp};
+
+    // légende
+    QFont petit = zone->font();
+    petit.setPixelSize(11);
+    p.setFont(petit);
+    qreal lx = 4;
+    for (int s = 0; s < 2; ++s) {
+        p.setPen(QPen(couleurs[s], 2.4));
+        p.drawLine(QPointF(lx, 9), QPointF(lx + 14, 9));
+        p.setPen(gris);
+        const qreal w = p.fontMetrics().horizontalAdvance(noms[s]);
+        p.drawText(QRectF(lx + 18, 0, w + 2, 18), Qt::AlignLeft | Qt::AlignVCenter, noms[s]);
+        lx += 18 + w + 14;
+    }
+
+    const QRectF zoneCourbe(34, 30, zone->width() - 44, zone->height() - 52);
+    if (moisComp.isEmpty()) {
+        p.setPen(gris);
+        p.drawText(zoneCourbe, Qt::AlignCenter, "Aucune donnée");
+        return;
+    }
+
+    // échelle « ronde » : 1, 2, 5, 10, 20, 50…
+    double maxi = 1;
+    for (const auto &s : series)
+        for (double v : s) maxi = std::max(maxi, v);
+    const int graduations = 4;
+    const double brut = std::max(1.0, maxi / graduations);
+    const double puissance = std::pow(10.0, std::floor(std::log10(brut)));
+    const double n = brut / puissance;
+    const double pas = (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * puissance;
+    const double yMax = pas * graduations;
+    const int nb = int(moisComp.size());
+    auto Y = [&](double v) { return zoneCourbe.bottom() - zoneCourbe.height() * v / yMax; };
+    auto X = [&](int i) {
+        return nb <= 1 ? zoneCourbe.center().x() : zoneCourbe.left() + zoneCourbe.width() * i / (nb - 1);
+    };
+
+    for (int t = 0; t <= graduations; ++t) {
+        const double v = pas * t;
+        p.setPen(QPen(t == 0 ? axe : grille, t == 0 ? 1.0 : 0.8));
+        p.drawLine(QPointF(zoneCourbe.left(), Y(v)), QPointF(zoneCourbe.right(), Y(v)));
+        p.setPen(gris);
+        p.drawText(QRectF(0, Y(v) - 8, 28, 16), Qt::AlignRight | Qt::AlignVCenter, QString::number(v));
+    }
+    const int chaque = std::max(1, (nb + 4) / 5);
+    for (int i = 0; i < nb; ++i) {
+        if (i % chaque != 0 && i != nb - 1) continue;
+        p.drawText(QRectF(X(i) - 32, zoneCourbe.bottom() + 4, 64, 16), Qt::AlignCenter, moisComp[i]);
+    }
+
+    for (int s = 0; s < 2; ++s) {
+        QPainterPath chemin;
+        for (int i = 0; i < nb; ++i) {
+            const QPointF pt(X(i), Y(series[s].value(i)));
+            if (i == 0) chemin.moveTo(pt); else chemin.lineTo(pt);
+        }
+        p.setPen(QPen(couleurs[s], 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(chemin);
+        for (int i = 0; i < nb; ++i) {
+            const QPointF pt(X(i), Y(series[s].value(i)));
+            p.setPen(QPen(Qt::white, 1.5));
+            p.setBrush(couleurs[s]);
+            p.drawEllipse(pt, 3.6, 3.6);
+            if (nb <= 8) {
+                p.setPen(couleurs[s]);
+                p.drawText(QRectF(pt.x() - 20, pt.y() - 19, 40, 14), Qt::AlignCenter,
+                           QString::number(series[s].value(i)));
+            }
+        }
+    }
+}
+
+// ----- MÉTIER : export PDF = les AFFICHES des compétitions affichées (une page par compétition)
+void HackTime::exporterPdfComp()
+{
+    if (filtreeComp.isEmpty()) {
+        QMessageBox::information(this, "Affiches PDF", "Aucune compétition à afficher.");
+        return;
+    }
+    const QString dossier = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + "/HackTime";
+    QDir().mkpath(dossier);
+    QString chemin = QFileDialog::getSaveFileName(this, "Enregistrer les affiches",
+                                                  dossier + "/Affiches_Competitions.pdf",
+                                                  "Document PDF (*.pdf)");
+    if (chemin.isEmpty()) return;
+    if (!chemin.endsWith(".pdf", Qt::CaseInsensitive)) chemin += ".pdf";
+
+    QPdfWriter pdf(chemin);
+    pdf.setPageSize(QPageSize(QPageSize::A4));
+    pdf.setPageOrientation(QPageLayout::Portrait);
+    pdf.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout::Millimeter);
+    pdf.setResolution(300);
+    pdf.setTitle("HackTime : affiches des compétitions");
+    pdf.setCreator("HackTime");
+
+    QPainter p;
+    if (!p.begin(&pdf)) {
+        QMessageBox::warning(this, "Affiches PDF",
+                             "Impossible de créer le fichier. Il est peut-être ouvert : fermez-le et réessayez.");
+        return;
+    }
+    for (int i = 0; i < filtreeComp.size(); ++i) {
+        if (i > 0) pdf.newPage();
+        dessinerAfficheComp(p, filtreeComp.at(i));
+    }
+    p.end();
+    afficherFichierComp("Affiches PDF", chemin);
+}
+
+// ----- MÉTIER : export Excel (.xlsx)
+//  Un .xlsx est une archive ZIP de fichiers XML : elle est écrite ici
+//  directement, sans bibliothèque externe (fichiers « stockés », sans compression).
+static quint32 calculerCrc32(const QByteArray &data)
+{
+    static quint32 table[256];
+    static bool pret = false;
+    if (!pret) {
+        for (quint32 i = 0; i < 256; ++i) {
+            quint32 c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        pret = true;
+    }
+    quint32 crc = 0xFFFFFFFFu;
+    for (char ch : data) crc = table[(crc ^ quint8(ch)) & 0xFF] ^ (crc >> 8);
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static void ecrire16(QByteArray &out, quint16 v)
+{
+    out.append(char(v & 0xFF));
+    out.append(char((v >> 8) & 0xFF));
+}
+
+static void ecrire32(QByteArray &out, quint32 v)
+{
+    for (int i = 0; i < 4; ++i) out.append(char((v >> (8 * i)) & 0xFF));
+}
+
+// archive ZIP : liste de {nom du fichier, contenu}
+static QByteArray creerZip(const QList<QPair<QByteArray, QByteArray>> &fichiers)
+{
+    QByteArray out, central;
+    for (const auto &f : fichiers) {
+        const quint32 position = quint32(out.size());
+        const quint32 crc = calculerCrc32(f.second);
+        const quint32 taille = quint32(f.second.size());
+        ecrire32(out, 0x04034b50); ecrire16(out, 20); ecrire16(out, 0); ecrire16(out, 0);
+        ecrire16(out, 0); ecrire16(out, 0x21);
+        ecrire32(out, crc); ecrire32(out, taille); ecrire32(out, taille);
+        ecrire16(out, quint16(f.first.size())); ecrire16(out, 0);
+        out += f.first;
+        out += f.second;
+
+        ecrire32(central, 0x02014b50); ecrire16(central, 20); ecrire16(central, 20);
+        ecrire16(central, 0); ecrire16(central, 0); ecrire16(central, 0); ecrire16(central, 0x21);
+        ecrire32(central, crc); ecrire32(central, taille); ecrire32(central, taille);
+        ecrire16(central, quint16(f.first.size())); ecrire16(central, 0); ecrire16(central, 0);
+        ecrire16(central, 0); ecrire16(central, 0); ecrire32(central, 0); ecrire32(central, position);
+        central += f.first;
+    }
+    const quint32 debutCentral = quint32(out.size());
+    out += central;
+    ecrire32(out, 0x06054b50); ecrire16(out, 0); ecrire16(out, 0);
+    ecrire16(out, quint16(fichiers.size())); ecrire16(out, quint16(fichiers.size()));
+    ecrire32(out, quint32(central.size())); ecrire32(out, debutCentral); ecrire16(out, 0);
+    return out;
+}
+
+static QString nomColonne(int index)   // 0 -> A, 1 -> B…
+{
+    QString nom;
+    for (int n = index + 1; n > 0; n = (n - 1) / 26) nom.prepend(QChar('A' + (n - 1) % 26));
+    return nom;
+}
+
+void HackTime::exporterExcelComp()
+{
+    if (filtreeComp.isEmpty()) {
+        QMessageBox::information(this, "Exporter Excel", "Aucune compétition à exporter.");
+        return;
+    }
+    QString chemin = QFileDialog::getSaveFileName(
+        this, "Enregistrer le fichier Excel",
+        QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + "/Competitions_HackTime.xlsx",
+        "Classeur Excel (*.xlsx)");
+    if (chemin.isEmpty()) return;
+    if (!chemin.endsWith(".xlsx", Qt::CaseInsensitive)) chemin += ".xlsx";
+
+    // lignes du tableau : en-tête, puis une ligne par compétition affichée
+    QVector<QStringList> lignes;
+    lignes.append({"Nom", "Thème", "Date début", "Date fin", "Mode", "Membres max",
+                   "Statut", "Salle", "Jury", "Sponsors", "Description"});
+    for (const Competition &c : filtreeComp) {
+        const QStringList x = infosComp.value(c.getId(), VIDE);
+        lignes.append({c.getNom(), c.getTheme(),
+                       c.getDateDebut().toString("dd/MM/yyyy"), c.getDateFin().toString("dd/MM/yyyy"),
+                       c.getMode(), QString::number(c.getNbMaxMembres()), c.getStatut(),
+                       x.value(0), c.getNomJury(), x.value(3), x.value(2)});
+    }
+    const QList<int> colonnesNombres = {5};                          // Membres max
+    const QList<int> largeurs = {34, 24, 13, 13, 13, 13, 13, 18, 34, 34, 60};
+
+    const QByteArray entete = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
+    QString feuille =
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+        "<sheetViews><sheetView workbookViewId=\"0\">"
+        "<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/>"
+        "</sheetView></sheetViews><cols>";
+    for (int i = 0; i < largeurs.size(); ++i)
+        feuille += QString("<col min=\"%1\" max=\"%1\" width=\"%2\" customWidth=\"1\"/>").arg(i + 1).arg(largeurs[i]);
+    feuille += "</cols><sheetData>";
+    for (int r = 0; r < lignes.size(); ++r) {
+        feuille += QString("<row r=\"%1\"%2>").arg(r + 1).arg(r == 0 ? " ht=\"22\" customHeight=\"1\"" : "");
+        for (int c = 0; c < lignes[r].size(); ++c) {
+            const QString ref = nomColonne(c) + QString::number(r + 1);
+            const QString style = r == 0 ? "1" : "2";    // 1 = en-tête bleu, 2 = cellule avec bordure
+            const QString valeur = lignes[r][c].toHtmlEscaped();
+            if (r > 0 && colonnesNombres.contains(c))
+                feuille += QString("<c r=\"%1\" s=\"%2\"><v>%3</v></c>").arg(ref, style, valeur);
+            else
+                feuille += QString("<c r=\"%1\" s=\"%2\" t=\"inlineStr\"><is><t xml:space=\"preserve\">%3</t></is></c>")
+                               .arg(ref, style, valeur);
+        }
+        feuille += "</row>";
+    }
+    feuille += QString("</sheetData><autoFilter ref=\"A1:%1%2\"/></worksheet>")
+                   .arg(nomColonne(lignes[0].size() - 1)).arg(lignes.size());
+
+    const QByteArray styles = entete +
+        "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+        "<fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font>"
+        "<font><b/><sz val=\"11\"/><color rgb=\"FFFFFFFF\"/><name val=\"Calibri\"/></font></fonts>"
+        "<fills count=\"3\"><fill><patternFill patternType=\"none\"/></fill>"
+        "<fill><patternFill patternType=\"gray125\"/></fill>"
+        "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF1665E8\"/><bgColor indexed=\"64\"/></patternFill></fill></fills>"
+        "<borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border>"
+        "<border><left style=\"thin\"><color rgb=\"FFD5DFEE\"/></left><right style=\"thin\"><color rgb=\"FFD5DFEE\"/></right>"
+        "<top style=\"thin\"><color rgb=\"FFD5DFEE\"/></top><bottom style=\"thin\"><color rgb=\"FFD5DFEE\"/></bottom><diagonal/></border></borders>"
+        "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
+        "<cellXfs count=\"3\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+        "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\"/></xf>"
+        "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\"/></xf></cellXfs>"
+        "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>";
+    const QByteArray classeur = entete +
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+        "<sheets><sheet name=\"Compétitions\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
+    const QByteArray liensClasseur = entete +
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+        "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+        "</Relationships>";
+    const QByteArray liensRacine = entete +
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+        "</Relationships>";
+    const QByteArray types = entete +
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+        "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+        "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+        "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+        "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>"
+        "</Types>";
+
+    const QByteArray xlsx = creerZip({{"[Content_Types].xml", types},
+                                      {"_rels/.rels", liensRacine},
+                                      {"xl/workbook.xml", classeur},
+                                      {"xl/_rels/workbook.xml.rels", liensClasseur},
+                                      {"xl/styles.xml", styles},
+                                      {"xl/worksheets/sheet1.xml", entete + feuille.toUtf8()}});
+    QFile f(chemin);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QMessageBox::warning(this, "Exporter Excel",
+                             "Impossible d'écrire le fichier. Il est peut-être ouvert dans Excel : fermez-le et réessayez.");
+        return;
+    }
+    f.write(xlsx);
+    f.close();
+    afficherFichierComp("Exporter Excel", chemin);
+}
+
+// message de fin d'export, avec un bouton pour ouvrir le fichier
+void HackTime::afficherFichierComp(const QString &titre, const QString &chemin)
+{
+    QMessageBox boite(QMessageBox::Information, titre,
+                      "Fichier enregistré :\n" + QDir::toNativeSeparators(chemin), QMessageBox::NoButton, this);
+    QPushButton *ouvrir = boite.addButton("Ouvrir", QMessageBox::AcceptRole);
+    boite.addButton("Fermer", QMessageBox::RejectRole);
+    boite.exec();
+    if (boite.clickedButton() == ouvrir) QDesktopServices::openUrl(QUrl::fromLocalFile(chemin));
+}
+
+// ----- MÉTIER : calendrier des compétitions (nouvelle interface)
+//  À gauche : le calendrier (jours colorés selon le statut, aujourd'hui en orange)
+//  À droite : TOUTES les compétitions en cartes ; celles du jour choisi sont mises en avant.
+//  Clic sur une carte : le calendrier va à sa date. Double-clic : carte « Détails ».
+void HackTime::ouvrirCalendrierComp()
+{
+    QDialog dlg(this);
+    dlg.setWindowTitle("Calendrier des compétitions");
+    dlg.resize(1040, 660);
+    dlg.setStyleSheet(
+        "QDialog { background:#F4F7FC; }"
+        "QLabel { color:#0E1A2B; background:transparent; }"
+        "QFrame#carteCal { background:#FFFFFF; border:1px solid #DCE5F0; border-radius:12px; }"
+        "QPushButton#btnCal { background:#FFFFFF; color:#1665E8; border:1px solid #1665E8;"
+        "  border-radius:8px; padding:6px 14px; font-weight:600; }"
+        "QPushButton#btnCal:hover { background:#EAF1FF; }"
+        "QCalendarWidget QWidget#qt_calendar_navigationbar { background:#1665E8; border-top-left-radius:10px;"
+        "  border-top-right-radius:10px; min-height:44px; }"
+        "QCalendarWidget QToolButton { color:white; font-size:15px; font-weight:700; background:transparent;"
+        "  border:0; padding:4px 10px; }"
+        "QCalendarWidget QToolButton:hover { background:rgba(255,255,255,0.18); border-radius:6px; }"
+        "QCalendarWidget QToolButton::menu-indicator { image:none; }"
+        "QCalendarWidget QSpinBox { color:white; background:#1665E8; border:0; font-size:15px; font-weight:700; }"
+        "QCalendarWidget QAbstractItemView { background:#FFFFFF; color:#0E1A2B; font-size:13px;"
+        "  selection-background-color:#1665E8; selection-color:white; outline:0; }"
+        "QCalendarWidget QAbstractItemView:disabled { color:#C3CCD9; }"
+        "QListWidget { background:transparent; border:0; outline:0; }"
+        "QListWidget::item { border:0; padding:0; margin:0 0 8px 0; }"
+        "QListWidget::item:selected { background:transparent; }"
+        "QScrollBar:vertical { width:9px; background:transparent; }"
+        "QScrollBar::handle:vertical { background:#C3CCD9; border-radius:4px; min-height:30px; }");
+
+    QLocale fr(QLocale::French);
+
+    // ---------------------------------------------------------------- partie gauche
+    QFrame *gauche = new QFrame(&dlg);
+    gauche->setObjectName("carteCal");
+    QVBoxLayout *lg = new QVBoxLayout(gauche);
+    lg->setContentsMargins(16, 16, 16, 16);
+    lg->setSpacing(12);
+
+    QLabel *titre = new QLabel("📅  Calendrier des compétitions", gauche);
+    titre->setStyleSheet("font-size:18px; font-weight:800;");
+    QPushButton *btnAujourdhui = new QPushButton("Aujourd'hui", gauche);
+    btnAujourdhui->setObjectName("btnCal");
+    btnAujourdhui->setCursor(Qt::PointingHandCursor);
+    QHBoxLayout *entete = new QHBoxLayout;
+    entete->addWidget(titre);
+    entete->addStretch();
+    entete->addWidget(btnAujourdhui);
+    lg->addLayout(entete);
+
+    QCalendarWidget *cal = new QCalendarWidget(gauche);
+    cal->setGridVisible(false);
+    cal->setFirstDayOfWeek(Qt::Monday);
+    cal->setLocale(fr);
+    cal->setVerticalHeaderFormat(QCalendarWidget::NoVerticalHeader);
+    cal->setHorizontalHeaderFormat(QCalendarWidget::ShortDayNames);
+    cal->setMinimumSize(520, 380);
+
+    // en-têtes des jours et week-end
+    QTextCharFormat entJours;
+    entJours.setForeground(QColor("#64748B"));
+    entJours.setFontWeight(QFont::DemiBold);
+    cal->setHeaderTextFormat(entJours);
+    QTextCharFormat weekend;
+    weekend.setForeground(QColor("#94A3B8"));
+    cal->setWeekdayTextFormat(Qt::Saturday, weekend);
+    cal->setWeekdayTextFormat(Qt::Sunday, weekend);
+
+    // chaque jour de compétition coloré selon le statut
+    for (const Competition &c : listeComp) {
+        QTextCharFormat f;
+        f.setBackground(QColor(statutBg(c.getStatut())));
+        f.setForeground(QColor(statutFg(c.getStatut())));
+        f.setFontWeight(QFont::Bold);
+        for (QDate d = c.getDateDebut(); d.isValid() && d <= c.getDateFin(); d = d.addDays(1))
+            cal->setDateTextFormat(d, f);
+    }
+    // aujourd'hui : orange souligné (par-dessus la couleur de statut éventuelle)
+    {
+        QTextCharFormat f = cal->dateTextFormat(QDate::currentDate());
+        f.setForeground(QColor("#FF6B00"));
+        f.setFontWeight(QFont::Black);
+        f.setFontUnderline(true);
+        cal->setDateTextFormat(QDate::currentDate(), f);
+    }
+    lg->addWidget(cal, 1);
+
+    // légende sous forme de pastilles
+    QHBoxLayout *legende = new QHBoxLayout;
+    legende->setSpacing(8);
+    for (const QString &s : STATUTS) {
+        QLabel *p = new QLabel(s, gauche);
+        p->setStyleSheet(QString("background:%1; color:%2; border-radius:10px; padding:3px 12px;"
+                                 "font-size:12px; font-weight:600;").arg(statutBg(s), statutFg(s)));
+        legende->addWidget(p);
+    }
+    QLabel *pAuj = new QLabel("Aujourd'hui", gauche);
+    pAuj->setStyleSheet("color:#FF6B00; font-size:12px; font-weight:700; text-decoration:underline;");
+    legende->addWidget(pAuj);
+    legende->addStretch();
+    lg->addLayout(legende);
+
+    QLabel *resumeMois = new QLabel(gauche);
+    resumeMois->setStyleSheet("color:#475569; font-size:13px;");
+    lg->addWidget(resumeMois);
+
+    // ---------------------------------------------------------------- partie droite
+    QFrame *droite = new QFrame(&dlg);
+    droite->setObjectName("carteCal");
+    QVBoxLayout *ld = new QVBoxLayout(droite);
+    ld->setContentsMargins(16, 16, 16, 16);
+    ld->setSpacing(8);
+    QLabel *titreListe = new QLabel(droite);
+    titreListe->setStyleSheet("font-size:16px; font-weight:800;");
+    QLabel *infoJour = new QLabel(droite);
+    infoJour->setWordWrap(true);
+    infoJour->setStyleSheet("color:#1665E8; font-size:13px; font-weight:600;");
+    QListWidget *liste = new QListWidget(droite);
+    liste->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    liste->setSelectionMode(QAbstractItemView::NoSelection);
+    QLabel *aide = new QLabel("Clic : aller à la date  ·  Double-clic : afficher dans les détails", droite);
+    aide->setStyleSheet("color:#94A3B8; font-size:11px;");
+    ld->addWidget(titreListe);
+    ld->addWidget(infoJour);
+    ld->addWidget(liste, 1);
+    ld->addWidget(aide);
+
+    // toutes les compétitions, de la plus ancienne à la plus récente
+    QVector<Competition> triees = listeComp;
+    std::sort(triees.begin(), triees.end(), [](const Competition &x, const Competition &y) {
+        return x.getDateDebut() < y.getDateDebut();
+    });
+    titreListe->setText(QString("Toutes les compétitions (%1)").arg(triees.size()));
+
+    // une carte par compétition ; « cartes » garde le cadre de chaque carte (pour la mise en avant)
+    QVector<QFrame *> cartes;
+    for (const Competition &c : triees) {
+        QListWidgetItem *it = new QListWidgetItem(liste);
+        it->setData(Qt::UserRole, c.getId());
+        QFrame *carte = new QFrame;
+        QHBoxLayout *lc = new QHBoxLayout(carte);
+        lc->setContentsMargins(12, 10, 12, 10);
+        lc->setSpacing(10);
+        QLabel *ico = new QLabel(themeIcon(c.getTheme()));
+        ico->setStyleSheet("font-size:22px; border:0; background:transparent;");
+        QLabel *texte = new QLabel(QString("<b style='font-size:14px'>%1</b><br>"
+                                           "<span style='color:#64748B'>%2 → %3  ·  %4</span>")
+                                       .arg(c.getNom().toHtmlEscaped(),
+                                            fr.toString(c.getDateDebut(), "d MMM yyyy"),
+                                            fr.toString(c.getDateFin(), "d MMM yyyy"),
+                                            c.getTheme().toHtmlEscaped()));
+        texte->setStyleSheet("border:0; background:transparent;");
+        QLabel *badge = new QLabel(c.getStatut());
+        badge->setStyleSheet(QString("background:%1; color:%2; border:0; border-radius:10px; padding:3px 10px;"
+                                     "font-size:11px; font-weight:700;")
+                                 .arg(statutBg(c.getStatut()), statutFg(c.getStatut())));
+        lc->addWidget(ico);
+        lc->addWidget(texte, 1);
+        lc->addWidget(badge, 0, Qt::AlignTop);
+        carte->setProperty("couleurStatut", statutFg(c.getStatut()));
+        it->setSizeHint(carte->sizeHint() + QSize(0, 6));
+        liste->setItemWidget(it, carte);
+        cartes << carte;
+    }
+    if (triees.isEmpty()) {
+        liste->addItem("Aucune compétition enregistrée.");
+    }
+
+    // style d'une carte : normale, ou mise en avant (compétition du jour choisi)
+    auto styler = [](QFrame *carte, bool enAvant) {
+        const QString couleur = carte->property("couleurStatut").toString();
+        carte->setStyleSheet(enAvant
+            ? QString("QFrame { background:#EAF1FF; border:2px solid %1; border-left:6px solid %1;"
+                      " border-radius:10px; }").arg(couleur)
+            : QString("QFrame { background:#FFFFFF; border:1px solid #E2E8F0; border-left:6px solid %1;"
+                      " border-radius:10px; }").arg(couleur));
+    };
+
+    auto majJour = [=](const QDate &d) {
+        int duJour = 0;
+        int premiere = -1;
+        for (int i = 0; i < triees.size(); ++i) {
+            const bool ceJour = d >= triees.at(i).getDateDebut() && d <= triees.at(i).getDateFin();
+            styler(cartes.at(i), ceJour);
+            if (ceJour) {
+                ++duJour;
+                if (premiere < 0) premiere = i;
+            }
+        }
+        infoJour->setText(QString("%1 : %2").arg(
+            fr.toString(d, "dddd d MMMM yyyy"),
+            duJour == 0 ? QString("aucune compétition ce jour-là")
+                        : QString("%1 compétition(s) en cours (encadrées)").arg(duJour)));
+        if (premiere >= 0) liste->scrollToItem(liste->item(premiere), QAbstractItemView::PositionAtTop);
+    };
+
+    // nombre de compétitions du mois affiché
+    auto majMois = [=](int annee, int mois) {
+        const QDate debutMois(annee, mois, 1);
+        const QDate finMois = debutMois.addMonths(1).addDays(-1);
+        int n = 0;
+        for (const Competition &c : triees)
+            if (c.getDateDebut() <= finMois && c.getDateFin() >= debutMois) ++n;
+        resumeMois->setText(QString("<b>%1</b> : %2 compétition(s) ce mois-ci")
+                                .arg(fr.toString(debutMois, "MMMM yyyy"), QString::number(n)));
+    };
+
+    connect(cal, &QCalendarWidget::selectionChanged, &dlg, [cal, majJour]() { majJour(cal->selectedDate()); });
+    connect(cal, &QCalendarWidget::currentPageChanged, &dlg, majMois);
+    connect(btnAujourdhui, &QPushButton::clicked, &dlg, [cal]() {
+        cal->setSelectedDate(QDate::currentDate());
+        cal->showToday();
+    });
+    connect(liste, &QListWidget::itemClicked, &dlg, [this, cal](QListWidgetItem *it) {
+        const int i = indexDeComp(it->data(Qt::UserRole).toInt());
+        if (i < 0) return;
+        const QDate debut = listeComp.at(i).getDateDebut();
+        cal->setCurrentPage(debut.year(), debut.month());
+        cal->setSelectedDate(debut);
+    });
+    connect(liste, &QListWidget::itemDoubleClicked, &dlg, [this, &dlg](QListWidgetItem *it) {
+        const int id = it->data(Qt::UserRole).toInt();
+        if (id <= 0) return;
+        idSelectionneComp = id;
+        afficherDetailsComp();
+        dlg.accept();
+    });
+
+    // ---------------------------------------------------------------- assemblage
+    QHBoxLayout *l = new QHBoxLayout(&dlg);
+    l->setContentsMargins(16, 16, 16, 16);
+    l->setSpacing(16);
+    l->addWidget(gauche, 3);
+    l->addWidget(droite, 2);
+
+    // ouverture sur la compétition sélectionnée (sinon aujourd'hui), au bon mois
+    const int i = indexDeComp(idSelectionneComp);
+    const QDate depart = i >= 0 ? listeComp.at(i).getDateDebut() : QDate::currentDate();
+    cal->setCurrentPage(depart.year(), depart.month());
+    cal->setSelectedDate(depart);
+    majJour(depart);
+    majMois(depart.year(), depart.month());
+    dlg.exec();
+}
+
+// ----- MÉTIER : affiche d'une compétition, dessinée sur une page A4 du PDF
+void HackTime::dessinerAfficheComp(QPainter &p, const Competition &c)
+{
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setRenderHint(QPainter::TextAntialiasing);
+    // on dessine dans un repère de 595 x 842 (taille A4 en points)
+    p.setWindow(0, 0, 595, 842);
+    const QRectF page(0, 0, 595, 842);
+    auto police = [](int taille, int graisse = QFont::Normal) {
+        QFont f("Segoe UI");
+        f.setPixelSize(taille);
+        f.setWeight(QFont::Weight(graisse));
+        return f;
+    };
+    const QStringList x = infosComp.value(c.getId(), VIDE);
+    QLocale fr(QLocale::French);
+
+    // fond : dégradé bleu nuit -> bleu, avec deux cercles décoratifs
+    QLinearGradient fond(0, 0, 595, 842);
+    fond.setColorAt(0.0, QColor("#0B1B3A"));
+    fond.setColorAt(0.6, QColor("#12317A"));
+    fond.setColorAt(1.0, QColor("#1665E8"));
+    p.fillRect(page, fond);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(255, 107, 0, 40));
+    p.drawEllipse(QPointF(560, 90), 170, 170);
+    p.setBrush(QColor(255, 255, 255, 18));
+    p.drawEllipse(QPointF(40, 780), 200, 200);
+
+    // logo
+    QImage logo(":/images/logo_hacktime_clair.png");
+    if (!logo.isNull()) {
+        const QSizeF t = QSizeF(logo.size()).scaled(QSizeF(190, 70), Qt::KeepAspectRatio);
+        p.drawImage(QRectF((595 - t.width()) / 2, 40, t.width(), t.height()), logo);
+    }
+
+    // bandeau thème
+    p.setPen(QColor("#FF8A3D"));
+    p.setFont(police(14, QFont::Bold));
+    p.drawText(QRectF(40, 130, 515, 22), Qt::AlignCenter,
+               QString("HACKATHON  ·  %1").arg(c.getTheme().toUpper()));
+
+    // titre
+    p.setPen(Qt::white);
+    p.setFont(police(44, QFont::Black));
+    QRectF zoneTitre(40, 160, 515, 150);
+    QRectF utilise = p.boundingRect(zoneTitre, Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap, c.getNom());
+    if (utilise.height() > 150) p.setFont(police(32, QFont::Black));
+    p.drawText(zoneTitre, Qt::AlignHCenter | Qt::AlignVCenter | Qt::TextWordWrap, c.getNom());
+
+    // bloc dates (orange)
+    const QRectF blocDates(95, 325, 405, 70);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor("#FF6B00"));
+    p.drawRoundedRect(blocDates, 14, 14);
+    p.setPen(Qt::white);
+    p.setFont(police(13, QFont::DemiBold));
+    p.drawText(blocDates.adjusted(0, 8, 0, -38), Qt::AlignCenter, "DATES");
+    p.setFont(police(20, QFont::Bold));
+    const QString dates = c.getDateDebut() == c.getDateFin()
+        ? fr.toString(c.getDateDebut(), "d MMMM yyyy")
+        : QString("Du %1 au %2").arg(fr.toString(c.getDateDebut(), "d MMMM"),
+                                     fr.toString(c.getDateFin(), "d MMMM yyyy"));
+    p.drawText(blocDates.adjusted(0, 28, 0, -6), Qt::AlignCenter, dates);
+
+    // quatre cartes d'information
+    const QString lieu = c.getMode() == "En ligne" ? QString("En ligne") : (x.value(0).isEmpty() ? QString("À préciser") : x.value(0));
+    const QList<QPair<QString, QString>> infos = {
+        {"MODE", c.getMode()},
+        {"LIEU", lieu},
+        {"ÉQUIPES", QString("%1 membres max").arg(c.getNbMaxMembres())},
+        {"JURY", c.getNomJury().isEmpty() ? QString("À annoncer") : c.getNomJury()}};
+    for (int k = 0; k < infos.size(); ++k) {
+        const QRectF carte(40 + (k % 2) * 262.5, 420 + (k / 2) * 86, 252.5, 74);
+        p.setPen(QPen(QColor(255, 255, 255, 60), 1));
+        p.setBrush(QColor(255, 255, 255, 26));
+        p.drawRoundedRect(carte, 12, 12);
+        p.setPen(QColor("#9DB8F5"));
+        p.setFont(police(11, QFont::Bold));
+        p.drawText(carte.adjusted(16, 10, -16, -44), Qt::AlignLeft | Qt::AlignVCenter, infos[k].first);
+        p.setPen(Qt::white);
+        p.setFont(police(17, QFont::Bold));
+        p.drawText(carte.adjusted(16, 30, -16, -8), Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap,
+                   infos[k].second);
+    }
+
+    // description
+    if (!x.value(2).isEmpty()) {
+        p.setPen(QColor("#DCE6FA"));
+        p.setFont(police(13));
+        p.drawText(QRectF(50, 600, 495, 90), Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap, x.value(2));
+    }
+
+    // sponsors
+    if (!x.value(3).isEmpty()) {
+        p.setPen(QColor("#9DB8F5"));
+        p.setFont(police(11, QFont::Bold));
+        p.drawText(QRectF(40, 700, 515, 18), Qt::AlignCenter, "AVEC LE SOUTIEN DE");
+        p.setPen(Qt::white);
+        p.setFont(police(15, QFont::Bold));
+        p.drawText(QRectF(40, 720, 515, 40), Qt::AlignCenter | Qt::TextWordWrap,
+                   QString(x.value(3)).replace(",", "  ·  "));
+    }
+
+    // pied de page
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0, 0, 0, 70));
+    p.drawRect(QRectF(0, 782, 595, 60));
+    p.setPen(Qt::white);
+    p.setFont(police(15, QFont::Bold));
+    p.drawText(QRectF(40, 782, 330, 60), Qt::AlignLeft | Qt::AlignVCenter, "Inscriptions ouvertes · HackTime");
+    const QRectF pastille(430, 799, 125, 26);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(statutBg(c.getStatut())));
+    p.drawRoundedRect(pastille, 13, 13);
+    p.setPen(QColor(statutFg(c.getStatut())));
+    p.setFont(police(12, QFont::Bold));
+    p.drawText(pastille, Qt::AlignCenter, c.getStatut());
+
+    p.restore();
+}
+
+// ----- MÉTIER : statistiques dans l'onglet « Statistiques » (comme le module Employés)
+void HackTime::ouvrirStatistiquesComp()
+{
+    ui->ongletsComp->setCurrentWidget(ui->ongletStatsComp);
+}
+
+// construit (ou reconstruit) le contenu de l'onglet des statistiques
+void HackTime::remplirOngletStatsComp()
+{
+    QScrollArea *zone = ui->zoneStatsComp;
+
+    // ---- calculs (à partir des compétitions lues dans Oracle)
+    const int total = int(listeComp.size());
+    int places = 0;
+    QMap<QString, int> parStatut, parTheme, parMode;
+    for (const Competition &c : listeComp) {
+        places += c.getNbMaxMembres();
+        parStatut[c.getStatut()]++;
+        parTheme[c.getTheme()]++;
+        parMode[c.getMode()]++;
+    }
+    const int faites = parStatut.value("En cours") + parStatut.value("Terminée");
+    const int taux = total ? qRound(100.0 * faites / total) : 0;
+
+    QWidget *contenu = new QWidget;
+    QVBoxLayout *l = new QVBoxLayout(contenu);
+    l->setContentsMargins(0, 0, 8, 0);
+    l->setSpacing(14);
+
+    auto carte = [](const QString &titre) {
+        QFrame *fr = new QFrame;
+        fr->setObjectName("carteStat");
+        QVBoxLayout *lc = new QVBoxLayout(fr);
+        lc->setContentsMargins(18, 14, 18, 16);
+        lc->setSpacing(10);
+        QLabel *t = new QLabel(titre);
+        t->setStyleSheet("font-size:16px; font-weight:800;");
+        lc->addWidget(t);
+        return fr;
+    };
+
+    // ---- 4 indicateurs
+    QHBoxLayout *kpis = new QHBoxLayout;
+    kpis->setSpacing(12);
+    const QList<QStringList> valeurs = {
+        {"🏆", "Compétitions", QString::number(total), "#1665E8"},
+        {"🪑", "Places (membres max)", QString::number(places), "#10B981"},
+        {"👤", "Participants estimés", QString::number(places * 4), "#FF6B00"},
+        {"📈", "Taux de participation", QString::number(taux) + " %", "#7C3AED"}};
+    for (const QStringList &v : valeurs) {
+        QFrame *k = new QFrame;
+        k->setObjectName("carteStat");
+        QVBoxLayout *lk = new QVBoxLayout(k);
+        lk->setContentsMargins(16, 12, 16, 12);
+        QLabel *haut = new QLabel(v[0] + "  " + v[1]);
+        haut->setStyleSheet("color:#64748B; font-size:13px;");
+        QLabel *chiffre = new QLabel(v[2]);
+        chiffre->setStyleSheet(QString("color:%1; font-size:30px; font-weight:800;").arg(v[3]));
+        lk->addWidget(haut);
+        lk->addWidget(chiffre);
+        kpis->addWidget(k);
+    }
+    l->addLayout(kpis);
+
+    // ---- courbes par mois (même dessin que la carte de la page, en grand)
+    QFrame *cCourbes = carte("Évolution par mois (date de début)");
+    QWidget *zoneCourbes = new QWidget;
+    zoneCourbes->setMinimumHeight(300);
+    zoneCourbes->installEventFilter(this);
+    zoneCourbesStatsComp = zoneCourbes;
+    cCourbes->layout()->addWidget(zoneCourbes);
+    QLabel *note = new QLabel("Courbe bleue : somme des « membres max » des compétitions qui commencent ce mois-là. "
+                              "Courbe orange : participants estimés (4 par équipe).");
+    note->setWordWrap(true);
+    note->setStyleSheet("color:#94A3B8; font-size:11px;");
+    cCourbes->layout()->addWidget(note);
+    l->addWidget(cCourbes);
+
+    // ---- répartitions : une barre par valeur
+    auto repartition = [&](const QString &titre, const QMap<QString, int> &donnees,
+                           const std::function<QString(const QString &)> &couleur,
+                           const std::function<QString(const QString &)> &icone) {
+        QFrame *c = carte(titre);
+        QList<QPair<int, QString>> lignes;
+        for (auto it = donnees.cbegin(); it != donnees.cend(); ++it) lignes.append({it.value(), it.key()});
+        std::sort(lignes.begin(), lignes.end(), [](const QPair<int, QString> &a, const QPair<int, QString> &b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        if (lignes.isEmpty()) {
+            QLabel *vide = new QLabel("Aucune donnée");
+            vide->setStyleSheet("color:#94A3B8;");
+            c->layout()->addWidget(vide);
+        }
+        for (const auto &li : lignes) {
+            QWidget *ligne = new QWidget;
+            QHBoxLayout *lh = new QHBoxLayout(ligne);
+            lh->setContentsMargins(0, 0, 0, 0);
+            QLabel *nom = new QLabel(icone(li.second) + "  " + li.second);
+            nom->setMinimumWidth(150);
+            QProgressBar *b = new QProgressBar;
+            b->setRange(0, qMax(1, total));
+            b->setValue(li.first);
+            b->setTextVisible(false);
+            b->setFixedHeight(10);
+            b->setStyleSheet(QString("QProgressBar::chunk { background:%1; border-radius:5px; }").arg(couleur(li.second)));
+            QLabel *nb = new QLabel(QString("%1  (%2 %)").arg(li.first)
+                                        .arg(total ? qRound(100.0 * li.first / total) : 0));
+            nb->setMinimumWidth(70);
+            nb->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            lh->addWidget(nom);
+            lh->addWidget(b, 1);
+            lh->addWidget(nb);
+            c->layout()->addWidget(ligne);
+        }
+        static_cast<QVBoxLayout *>(c->layout())->addStretch();
+        return c;
+    };
+    QHBoxLayout *bas = new QHBoxLayout;
+    bas->setSpacing(12);
+    bas->addWidget(repartition("Par statut", parStatut,
+                               [](const QString &s) { return statutFg(s); },
+                               [](const QString &) { return QString("●"); }));
+    bas->addWidget(repartition("Par mode", parMode,
+                               [](const QString &) { return QString("#1665E8"); },
+                               [](const QString &m) { return modeIcon(m); }));
+    l->addLayout(bas);
+    l->addWidget(repartition("Par thème", parTheme,
+                             [](const QString &) { return QString("#FF6B00"); },
+                             [](const QString &t) { return themeIcon(t); }));
+    l->addStretch();
+
+    zone->setWidget(contenu);   // l'ancien contenu est supprimé par la QScrollArea
+}
+
+// ----- SCÉNARIO ARDUINO : borne de suivi des compétitions
+//  Arduino -> Qt : "N" (bouton SUIVANTE), "S" (bouton STATUT)
+//  Qt -> Arduino : "C|ligne1|ligne2" (affichage), "A|..|.." (alerte + 3 bips), "B" (bip)
+//  Le bouton STATUT fait un UPDATE dans Oracle (Planifiée -> En cours -> Terminée).
+void HackTime::initArduinoComp()
+{
+    const int r = arduinoComp.connect_arduino();
+    if (r != 0) {
+        ui->bellComp->setToolTip(r == -1 ? "Borne Arduino non branchée" : "Borne Arduino : port occupé");
+        return;
+    }
+    ui->bellComp->setToolTip("Borne Arduino connectée sur " + arduinoComp.getarduino_port_name());
+    connect(arduinoComp.getserial(), &QSerialPort::readyRead, this, &HackTime::lireArduinoComp);
+}
+
+// texte pour l'écran LCD : sans accents et coupé à 16 caractères
+static QString texteLcd(const QString &t)
+{
+    QString s = t.normalized(QString::NormalizationForm_D);
+    s.remove(QRegularExpression("[^\\x20-\\x7E]"));
+    return s.left(16);
+}
+
+// envoie à la borne la compétition numéro indexArduinoComp (liste triée comme le tableau)
+void HackTime::envoyerArduinoComp(bool alerte)
+{
+    if (!arduinoComp.estConnecte()) return;
+    QString l1 = "Aucune", l2 = "competition";
+    if (!listeComp.isEmpty()) {
+        indexArduinoComp = (indexArduinoComp % listeComp.size() + listeComp.size()) % listeComp.size();
+        const Competition &c = listeComp.at(indexArduinoComp);
+        const int jours = QDate::currentDate().daysTo(c.getDateDebut());
+        const QString quand = c.getStatut() == "Planifiée"
+                                  ? (jours > 0 ? QString("J-%1").arg(jours) : QString("auj."))
+                                  : (c.getStatut() == "En cours" ? QString("live") : QString("fini"));
+        l1 = c.getNom();
+        l2 = QString("%1 %2").arg(c.getStatut(), quand);
+    }
+    arduinoComp.write_to_arduino(QString("%1|%2|%3\n").arg(QString(alerte ? "A" : "C"), texteLcd(l1), texteLcd(l2)).toLatin1());
+}
+
+// au démarrage de la session : alerte si une compétition planifiée commence aujourd'hui
+void HackTime::alerteArduinoComp()
+{
+    for (int i = 0; i < listeComp.size(); ++i) {
+        const Competition &c = listeComp.at(i);
+        if (c.getStatut() == "Planifiée" && c.getDateDebut() == QDate::currentDate()) {
+            indexArduinoComp = i;
+            envoyerArduinoComp(true);
+            return;
+        }
+    }
+    envoyerArduinoComp(false);
+}
+
+// lecture des commandes de la borne (une commande par ligne)
+void HackTime::lireArduinoComp()
+{
+    tamponArduinoComp += arduinoComp.read_from_arduino();
+    int fin;
+    while ((fin = tamponArduinoComp.indexOf('\n')) >= 0) {
+        const QString cmd = QString::fromLatin1(tamponArduinoComp.left(fin)).trimmed();
+        tamponArduinoComp.remove(0, fin + 1);
+        if (roleComp.isEmpty() || listeComp.isEmpty()) continue;   // personne de connecté au module
+
+        if (cmd == "N") {                       // compétition suivante
+            ++indexArduinoComp;
+            envoyerArduinoComp(false);
+        } else if (cmd == "S") {                // statut suivant, enregistré dans Oracle
+            const Competition c = listeComp.at(indexArduinoComp % listeComp.size());
+            const QString suivant = c.getStatut() == "Planifiée" ? "En cours"
+                                  : c.getStatut() == "En cours"  ? "Terminée" : "Planifiée";
+            if (Competition::changerStatut(c.getId(), suivant)) {
+                const int id = c.getId();
+                afficherComp();                 // relit Oracle (tableau, statistiques...)
+                for (int i = 0; i < listeComp.size(); ++i)
+                    if (listeComp.at(i).getId() == id) indexArduinoComp = i;
+                arduinoComp.write_to_arduino("B\n");
+                envoyerArduinoComp(false);
+            }
+        }
+    }
 }
 
 // =====================================================================
@@ -441,10 +2047,12 @@ void HackTime::initEquipe()
 // === MODULE PARTICIPANT ==============================================
 // =====================================================================
 
-// 💡 Étudiant responsable du module Participant écrit ici
+// Module Participants : l'interface et la logique sont dans participantui.cpp (classe ModuleParticipants)
+// et la classe métier dans participant.cpp (classe Participant, espace de noms Metier).
 
 void HackTime::initParticipant()
 {
+    moduleParticipants = new ModuleParticipants(ui, this);
 }
 
 // =====================================================================

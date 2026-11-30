@@ -43,6 +43,12 @@ static QString codeVersStatut(const QString &c)
     return "Planifiée";
 }
 
+// ID_JURY : NULL dans Oracle quand aucun jury n'est choisi
+static QVariant valeurJury(int idJury)
+{
+    return idJury > 0 ? QVariant(idJury) : QVariant(QMetaType::fromType<int>());
+}
+
 QString Competition::derniereErreur() { return lastError; }
 
 // ------------------------------------------------------------- constructeurs
@@ -88,8 +94,9 @@ bool Competition::ajouter()
 
     QSqlQuery query;
     query.prepare("INSERT INTO COMPETITION (ID_COMPETITION, NOM, THEME, DATE_DEBUT, DATE_FIN, "
-                  "NB_MAX_MEMBRES, STATUT, MODE_COMP) "
-                  "VALUES (:id, :nom, :theme, :debut, :fin, :max, :statut, :mode)");
+                  "NB_MAX_MEMBRES, STATUT, MODE_COMP, ID_JURY) "
+                  "VALUES (:id, :nom, :theme, :debut, :fin, :max, :statut, :mode, :jury)");
+    query.bindValue(":jury", valeurJury(idJury));
     query.bindValue(":id", id);
     query.bindValue(":nom", nom.simplified());
     query.bindValue(":theme", theme);
@@ -124,8 +131,9 @@ bool Competition::modifier()
 {
     QSqlQuery query;
     query.prepare("UPDATE COMPETITION SET NOM = :nom, THEME = :theme, DATE_DEBUT = :debut, "
-                  "DATE_FIN = :fin, NB_MAX_MEMBRES = :max, STATUT = :statut, MODE_COMP = :mode "
-                  "WHERE ID_COMPETITION = :id");
+                  "DATE_FIN = :fin, NB_MAX_MEMBRES = :max, STATUT = :statut, MODE_COMP = :mode, "
+                  "ID_JURY = :jury WHERE ID_COMPETITION = :id");
+    query.bindValue(":jury", valeurJury(idJury));
     query.bindValue(":nom", nom.trimmed());
     query.bindValue(":theme", theme);
     query.bindValue(":debut", dateDebut);
@@ -162,8 +170,11 @@ QVector<Competition> Competition::lister()
 {
     QVector<Competition> out;
     QSqlQuery query;
-    query.prepare("SELECT ID_COMPETITION, NOM, THEME, DATE_DEBUT, DATE_FIN, NB_MAX_MEMBRES, "
-                  "STATUT, MODE_COMP FROM COMPETITION ORDER BY ID_COMPETITION");
+    // LEFT JOIN : le nom du jury vient de la table EMPLOYE (une compétition peut ne pas avoir de jury)
+    query.prepare("SELECT C.ID_COMPETITION, C.NOM, C.THEME, C.DATE_DEBUT, C.DATE_FIN, C.NB_MAX_MEMBRES, "
+                  "C.STATUT, C.MODE_COMP, C.ID_JURY, E.PRENOM || ' ' || E.NOM "
+                  "FROM COMPETITION C LEFT JOIN EMPLOYE E ON E.ID_EMPLOYE = C.ID_JURY "
+                  "ORDER BY C.ID_COMPETITION");
     if (!executer(query, "Lecture")) return out;
     while (query.next()) {
         Competition c;
@@ -175,7 +186,54 @@ QVector<Competition> Competition::lister()
         c.nbMaxMembres = query.value(5).toInt();
         c.statut = codeVersStatut(query.value(6).toString());
         c.mode = codeVersMode(query.value(7).toString());
+        c.idJury = query.value(8).toInt();                  // NULL -> 0
+        c.nomJury = query.value(9).toString().trimmed();
         out.append(c);
     }
     return out;
+}
+
+// Jurys = employés dont le rôle est JURY dans la table EMPLOYE (module Employés)
+QList<QPair<int, QString>> Competition::listerJurys()
+{
+    QList<QPair<int, QString>> jurys;
+    QSqlQuery query;
+    query.prepare("SELECT ID_EMPLOYE, PRENOM, NOM FROM EMPLOYE WHERE ROLE = 'JURY' ORDER BY NOM, PRENOM");
+    if (!executer(query, "Lecture des jurys")) return jurys;
+    while (query.next())
+        jurys.append({query.value(0).toInt(),
+                      query.value(1).toString().trimmed() + " " + query.value(2).toString().trimmed()});
+    return jurys;
+}
+
+// Connexion à l'application : on cherche l'employé dans la table EMPLOYE (LOGIN + MDP).
+// La colonne ACCES dit quelle gestion il peut ouvrir. Si elle est vide :
+// ADMINISTRATEUR -> TOUT, autre rôle -> EMPLOYES. Renvoie une chaîne vide si le compte est inconnu.
+QString Competition::accesConnexion(const QString &login, const QString &mdp)
+{
+    QSqlQuery query;
+    query.prepare("SELECT NVL(ACCES, CASE ROLE WHEN 'ADMINISTRATEUR' THEN 'TOUT' ELSE 'EMPLOYES' END) "
+                  "FROM EMPLOYE WHERE LOGIN = :login AND MDP = :mdp");
+    query.bindValue(":login", login);
+    query.bindValue(":mdp", mdp);
+    if (!query.exec()) {
+        // colonne ACCES pas encore créée (script comptes_connexion.sql non exécuté) : accès selon le rôle
+        query.prepare("SELECT CASE ROLE WHEN 'ADMINISTRATEUR' THEN 'TOUT' ELSE 'EMPLOYES' END "
+                      "FROM EMPLOYE WHERE LOGIN = :login AND MDP = :mdp");
+        query.bindValue(":login", login);
+        query.bindValue(":mdp", mdp);
+        if (!executer(query, "Connexion")) return QString();
+    }
+    if (!query.next()) return QString();
+    return query.value(0).toString().trimmed().toUpper();
+}
+
+// Scénario Arduino : le bouton STATUT de la borne fait avancer le statut dans Oracle
+bool Competition::changerStatut(int id, const QString &statut)
+{
+    QSqlQuery query;
+    query.prepare("UPDATE COMPETITION SET STATUT = :statut WHERE ID_COMPETITION = :id");
+    query.bindValue(":statut", statutVersCode(statut));
+    query.bindValue(":id", id);
+    return executer(query, "Changement de statut");
 }

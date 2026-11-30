@@ -1,5 +1,14 @@
 QT += core gui widgets sql printsupport
 
+# Borne Arduino : nécessite le module Qt Serial Port.
+# S'il n'est pas installé, l'application compile quand même (sans la borne).
+qtHaveModule(serialport) {
+    QT += serialport
+} else {
+    DEFINES += SANS_SERIALPORT
+    message("Module Qt Serial Port absent : borne Arduino desactivee")
+}
+
 CONFIG += c++17
 
 TARGET = HackTime
@@ -9,18 +18,26 @@ TEMPLATE = app
 msvc: QMAKE_CXXFLAGS += /utf-8
 
 SOURCES += \
+    arduino.cpp \
     competition.cpp \
     connection.cpp \
     employe.cpp \
     hacktime.cpp \
     main.cpp \
+    participant.cpp \
+    participantalerte.cpp \
+    participantui.cpp \
     statsemploye.cpp
 
 HEADERS += \
+    arduino.h \
     competition.h \
     connection.h \
     employe.h \
     hacktime.h \
+    participant.h \
+    participantalerte.h \
+    participantui.h \
     statsemploye.h
 
 FORMS += \
