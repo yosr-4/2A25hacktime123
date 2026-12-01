@@ -1,26 +1,28 @@
 #include "connection.h"
-#include <QDebug>
 
-// Oracle ODBC DSN configured on the development machine.
-static const char *SOURCE = "HackathonXE";
+// ===== Paramètres de connexion : à remplacer par les tiens =====
+// SOURCE       = source de données ODBC 64 bits (créée dans « Sources de données ODBC (64 bits) »)
+// UTILISATEUR  = utilisateur Oracle créé pour le projet
+// MOT_DE_PASSE = son mot de passe
+static const char *SOURCE = "Source_Projet2A";
 static const char *UTILISATEUR = "hackathon";
 static const char *MOT_DE_PASSE = "hackathon26";
 
+// Le pilote ODBC est choisi une seule fois, dans le constructeur du Singleton.
 Connection::Connection()
-    : db(QSqlDatabase::addDatabase("QODBC"))
 {
+    db = QSqlDatabase::addDatabase("QODBC");
 }
 
+// Ferme la connexion si elle est encore ouverte à la fin du programme.
 Connection::~Connection()
 {
     if (db.isOpen())
         db.close();
-    if (QSqlDatabase::contains("hackathon_connection")) {
-        QSqlDatabase named = QSqlDatabase::database("hackathon_connection", false);
-        if (named.isOpen()) named.close();
-    }
 }
 
+// Meyers Singleton : instance statique locale, créée au premier appel,
+// vivante pendant toute la durée du programme.
 Connection &Connection::createInstance()
 {
     static Connection instance;
@@ -33,27 +35,12 @@ bool Connection::createConnection()
     db.setUserName(UTILISATEUR);
     db.setPassword(MOT_DE_PASSE);
 
-    if (!db.isOpen() && !db.open()) {
-        qDebug() << "Oracle connection failed:" << db.lastError().text();
-        return false;
+    if (db.open()) {
+        qDebug() << "Connexion établie";
+        return true;
     }
-
-    // The teams CRUD module explicitly requests this named connection.
-    if (!QSqlDatabase::contains("hackathon_connection")) {
-        QSqlDatabase teamsDb = QSqlDatabase::cloneDatabase(db, "hackathon_connection");
-        if (!teamsDb.open()) {
-            qDebug() << "Teams Oracle connection failed:" << teamsDb.lastError().text();
-            return false;
-        }
-    } else {
-        QSqlDatabase teamsDb = QSqlDatabase::database("hackathon_connection");
-        if (!teamsDb.isOpen() && !teamsDb.open()) {
-            qDebug() << "Teams Oracle connection failed:" << teamsDb.lastError().text();
-            return false;
-        }
-    }
-    qDebug() << "Oracle connections ready (default + hackathon_connection).";
-    return true;
+    qDebug() << "Échec de la connexion :" << db.lastError().text();
+    return false;
 }
 
 QString Connection::lastError() const

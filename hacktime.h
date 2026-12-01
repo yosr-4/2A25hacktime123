@@ -14,13 +14,29 @@
 #define HACKTIME_H
 
 #include <QMainWindow>
+#include <QDialog>
+#include <QPointer>
+#include <QMap>
 #include <QPixmap>
+#include <QStringList>
 #include <QVector>
 #include "competition.h"
+#include "arduino.h"
+#include "employe.h"
+
+#include <QList>
+#include <QMap>
+
+class QLabel;
+class QMenu;
+class QTimer;
+class StatsWidget;
+
+class QPainter;
+class QPropertyAnimation;
 
 QT_BEGIN_NAMESPACE
 namespace Ui { class HackTime; }
-class MainWindow;
 QT_END_NAMESPACE
 
 class HackTime : public QMainWindow
@@ -52,9 +68,10 @@ private slots:
 
     // 💡 Étudiant responsable du module Compétition travaille ici uniquement
 
-    void on_BLoginCompet_clicked();     // « Se connecter »
-    void on_btnSaveComp_clicked();      // AJOUTER / MODIFIER
-    void on_btnClearComp_clicked();     // vider le formulaire
+    void on_BLoginCompet_clicked();               // « Se connecter »
+    void on_btnSaveComp_clicked();                    // Ajouter / Modifier
+    void on_btnClearComp_clicked();                   // vider le formulaire
+    void on_btnDetailsComp_clicked();                 // détails de la compétition sélectionnée
 
     // =================================================================
     // === MODULE EQUIPE ===============================================
@@ -80,7 +97,38 @@ private slots:
 
     // 💡 Étudiant responsable du module Employé écrit ici
 
+    // Employés (CRUD)
+    void enregistrerEmploye();
+    void effacerFormulaireEmp();
+    void modifierEmploye(int id);
+    void supprimerEmploye(int id);
+    void selectionnerEmploye(int id);
+
+    // Liste
+    void rafraichirListeEmp();
+    void changerPageEmp(int decalage);
+    void trierParColonneEmp(int colonne);
+    void exporterPdfEmp();
+    void exporterExcelEmp();
+
+    // Charge et répartition des compétitions
+    void corrigerAlertesEmp();
+    void toutRepartirEmp();
+    void changerResponsableEmp(int idCompetition, int idEmploye);
+
+    void ajouterEmployesDemo();
+
+    // Mot de passe oublié (page de connexion) et notifications
+    void motDePasseOublieEmp();
+    void verifierNotificationsEmp();
+    void afficherHistoriqueEmp();
+
 private:
+    // ----- accès : chaque compte n'ouvre que sa gestion (colonne ACCES de EMPLOYE)
+    void limiterAcces(const QString &module);
+    bool accesAutorise(const QString &module);
+    QString accesModule = "TOUT";
+
     // ----- initialisation de chaque module (une méthode par module)
     void initCompetition();
     void initEquipe();
@@ -89,16 +137,114 @@ private:
     void initEmploye();
 
     Ui::HackTime *ui;
-    MainWindow *teamManagementWidget = nullptr;
+    QObject *moduleParticipants = nullptr;   // module Participants (participantui.h)
 
-    // ----- MODULE COMPETITION
-    void afficherComp();                 // AFFICHER : remplit le tableau depuis Oracle
-    void afficherDetailsComp(int id);
-    void chargerFormulaireComp(int id);  // ✏️ MODIFIER : charge la compétition dans le formulaire
-    void supprimerComp(int id);          // 🗑️ SUPPRIMER
-    QVector<Competition> listeComp;      // compétitions lues dans la base
-    int idEnModificationComp = 0;        // 0 = ajout, sinon ID modifié
-    QPixmap fondLogin, fondLoginAjuste;  // fond de la page de connexion
+    // =================================================================
+    // === MODULE COMPETITION (méthodes et données) ====================
+    // =================================================================
+    bool filtreEvenementsComp(QObject *obj, QEvent *ev);
+    // login
+    void preparerLoginComp();
+    void afficherLoginComp();
+    void seConnecterComp();
+    void deconnexionComp();
+    bool peutModifierComp() const;
+    bool peutSupprimerComp() const;
+    // CRUD
+    void afficherComp();
+    void remplirTableauComp();
+    void chargerFormulaireComp(int id);
+    void supprimerComp(int id);
+    Competition lireFormulaireComp() const;
+    // métiers : recherche, filtres, tri, calendrier, export PDF, export Excel
+    void appliquerFiltresComp();
+    void remplirAnneesComp();
+    void reinitialiserFiltresComp();
+    void ouvrirCalendrierComp();
+    void exporterPdfComp();
+    void exporterExcelComp();
+    void afficherFichierComp(const QString &titre, const QString &chemin);
+    void dessinerAfficheComp(QPainter &p, const Competition &c);   // affiche A4 d'une compétition
+    void ouvrirStatistiquesComp();                      // onglet « Statistiques »
+    void remplirOngletStatsComp();
+    // affichage
+    void preparerFenetreComp();
+    void afficherDetailsComp();
+    void mettreAJourStatistiquesComp();
+    void dessinerCourbesComp(QWidget *zone);
+    void construirePagesComp(int nbPages);
+    QWidget *creerBadgeComp(const QString &statut);
+    QWidget *creerActionsComp(int id);
+    int indexDeComp(int id) const;
+    void chargerInfosComp();
+    void enregistrerInfosComp();
+
+    QString roleComp;
+    QVector<Competition> listeComp, filtreeComp;
+    QMap<int, QStringList> infosComp;        // ID -> {salle, jury, description, sponsors}
+    int idSelectionneComp = 0;
+    int idEnModificationComp = 0;
+    int pageComp = 0;
+    QStringList moisComp;
+    QVector<double> equipesParMoisComp, participantsParMoisComp;
+    QPixmap fondLogin, fondLoginAjuste;
+    QPropertyAnimation *clignotementLoginComp = nullptr;
+    // scénario Arduino (borne d'affichage des compétitions)
+    void initArduinoComp();
+    void envoyerArduinoComp();
+    void lireArduinoComp();
+    Arduino arduinoComp;
+    QByteArray tamponArduinoComp;
+    int indexArduinoComp = 0;
+    QPointer<QWidget> zoneCourbesStatsComp;  // zone du graphique dans l'onglet Statistiques
+
+    // ----- MODULE EMPLOYE
+    void preparerBarreHauteEmp();
+    void preparerOngletListeEmp();
+    void preparerOngletStatistiquesEmp();
+    void preparerOngletChargeEmp();
+    void preparerOngletAffectationEmp();
+    void preparerCarteDetailsEmp();
+    void preparerCarteFormulaireEmp();
+    void rafraichirToutEmp();
+    void rafraichirIndicateursEmp();
+    void rafraichirStatistiquesEmp();
+    void rafraichirChargeEmp();
+    void rafraichirAffectationEmp();
+    void rafraichirDetailsEmp();
+    void remplirFormulaireEmp(const Employe *e);
+    void messageEmp(const QString &texte, bool erreur = false);
+    void signalerNouvellesAlertesEmp(const QList<int> &avant);
+    void afficherRapportEmp(const QList<LigneRapport> &rapport);
+    QList<Employe> listeFiltreeEmp() const;
+    QMap<int, int> chargeParEmploye() const;
+    QList<int> idsEnAlerte() const;
+    QString categorieCharge(const Employe &e) const;
+    const Employe *employeParId(int id) const;
+    void notifierEmp(const QString &action, const QString &message);   // enregistre dans NOTIFICATION
+    QString auteurEmp() const;                                        // login du compte connecté
+    QWidget *panneauNotificationsEmp(const QList<Alerte> &alertes, int nonLues);   // contenu de la cloche
+    QString descriptionFiltresEmp() const;                            // filtres rappelés dans les exports
+
+    Employe Etmp;                              // objet utilisé pour appeler supprimer()
+    QList<Employe> m_employes;                  // employés lus dans la base
+    QList<CompetitionGeree> m_competitionsEmp;  // compétitions et leurs responsables (GERER)
+    QList<LigneRapport> m_rapportEmp;           // compte rendu de la dernière répartition
+    bool m_rapportVisibleEmp = false;
+    int m_selectionEmp = 0;                     // employé affiché dans « Détails »
+    int m_editionEmp = 0;                       // employé en cours de modification (0 = ajout)
+    int m_pageEmp = 0;
+    Employe::Tri m_triEmp = Employe::ParId;
+    bool m_croissantEmp = true;
+    bool m_statsParChargeEmp = false;
+    QString m_utilisateurEmp = "Administrateur";
+    QString m_loginSuggereEmp;                  // login proposé à partir de l'e-mail
+    QMenu *m_menuAlertesEmp = nullptr;          // alertes de la cloche
+    QLabel *m_toastEmp = nullptr;               // message temporaire en bas de la page
+    QTimer *m_toastTimerEmp = nullptr;
+    StatsWidget *m_statsEmp = nullptr;          // graphique de l'onglet Statistiques
+    QTimer *m_timerNotifEmp = nullptr;          // vérifie les nouvelles notifications
+    int m_dernierIdNotifEmp = 0;                // dernière notification déjà signalée
 };
 
 #endif // HACKTIME_H

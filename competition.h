@@ -13,6 +13,8 @@
 #include <QSqlQueryModel>
 #include <QString>
 #include <QStringList>
+#include <QList>
+#include <QPair>
 #include <QVector>
 
 class Competition
@@ -32,6 +34,8 @@ public:
     int getNbMaxMembres() const { return nbMaxMembres; }
     QString getStatut() const { return statut; }   // « Planifiée », « En cours », « Terminée »
     QString getMode() const { return mode; }       // « Présentiel », « En ligne », « Hybride »
+    int getIdJury() const { return idJury; }       // ID_JURY (employé de rôle JURY), 0 = aucun
+    QString getNomJury() const { return nomJury; } // « Prénom Nom » du jury (lu avec lister())
 
     // ----- setters
     void setId(int v) { id = v; }
@@ -42,6 +46,8 @@ public:
     void setNbMaxMembres(int v) { nbMaxMembres = v; }
     void setStatut(const QString &v) { statut = v; }
     void setMode(const QString &v) { mode = v; }
+    void setIdJury(int v) { idJury = v; }
+    void setNomJury(const QString &v) { nomJury = v; }
 
     // ----- contrôle de saisie : message d'erreur, ou chaîne vide si tout est valide
     QString verifier() const;
@@ -51,12 +57,19 @@ public:
     QSqlQueryModel *afficher();              // SELECT, pour un QTableView
     bool modifier();                         // UPDATE selon l'ID
     static bool supprimer(int id);           // DELETE
+    static bool changerStatut(int id, const QString &statut);   // UPDATE du statut (scénario Arduino)
     static bool nomExiste(const QString &nom, int idExclu = 0);   // nom déjà utilisé ?
     static QVector<Competition> lister();    // SELECT, pour remplir le tableau de l'interface
-    static QString derniereErreur();         // message Oracle de la dernière erreur
+    static QList<QPair<int, QString>> listerJurys();   // employés JURY : {ID_EMPLOYE, « Prénom Nom »}
+    static QString derniereErreur();
+    // connexion : gestion autorisée pour LOGIN + MDP (table EMPLOYE), sinon vide
+    // TOUT, COMPETITIONS, EQUIPES, PARTICIPANTS, ATELIERS ou EMPLOYES
+    static QString accesConnexion(const QString &login, const QString &mdp);         // message Oracle de la dernière erreur
 
 private:
     int id = 0;
+    int idJury = 0;          // colonne ID_JURY (clé étrangère vers EMPLOYE)
+    QString nomJury;
     QString nom, theme;
     QDate dateDebut, dateFin;
     int nbMaxMembres = 5;

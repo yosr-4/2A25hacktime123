@@ -1,27 +1,66 @@
-QT += core gui widgets sql
+QT += core gui widgets sql printsupport network
+
+# Module Employés : export Excel .xlsx (fichiers XML compressés avec QZipWriter)
+QT += core-private
+
+# Module Employés : smtp.ini (envoi du code « mot de passe oublié ») est cherché dans ce dossier
+DEFINES += DOSSIER_PROJET=\\\"$$PWD\\\"
+
+# Borne Arduino : nécessite le module Qt Serial Port.
+# S'il n'est pas installé, l'application compile quand même (sans la borne).
+qtHaveModule(serialport) {
+    QT += serialport
+} else {
+    DEFINES += SANS_SERIALPORT
+    message("Module Qt Serial Port absent : borne Arduino desactivee")
+}
+
 CONFIG += c++17
 
 TARGET = HackTime
 TEMPLATE = app
 
-# Support UTF-8 source files (French accents and Arabic comments)
+# fichiers sources en UTF-8 (accents, emojis)
 msvc: QMAKE_CXXFLAGS += /utf-8
 
 SOURCES += \
+    arduino.cpp \
     competition.cpp \
     connection.cpp \
+    employe.cpp \
+    equipes.cpp \
     hacktime.cpp \
-    interface.cpp \
-    main.cpp
+    main.cpp \
+    motdepasseoublie.cpp \
+    notification.cpp \
+    participant.cpp \
+    participantalerte.cpp \
+    participantui.cpp \
+    rapportemploye.cpp \
+    smtp.cpp \
+    statsemploye.cpp \
+    verificationemail.cpp
 
 HEADERS += \
+    arduino.h \
     competition.h \
     connection.h \
+    employe.h \
+    equipes.h \
     hacktime.h \
-    interface.h
+    motdepasseoublie.h \
+    notification.h \
+    participant.h \
+    participantalerte.h \
+    participantui.h \
+    rapportemploye.h \
+    smtp.h \
+    statsemploye.h \
+    verificationemail.h
 
 FORMS += \
-    hacktime.ui \
-    interface.ui
+    hacktime.ui
 
-RESOURCES += ressources.qrc
+RESOURCES += \
+    employes.qrc \
+    ressources.qrc

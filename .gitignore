@@ -1,0 +1,16 @@
+# Qt Creator / fichiers générés
+*.pro.user*
+*.user
+build*/
+Makefile*
+*.o
+*.obj
+moc_*
+ui_*.h
+qrc_*.cpp
+debug/
+release/
+*.exe
+
+# Module Employés : identifiants Gmail (mot de passe d'application), jamais sur GitHub
+smtp.ini
