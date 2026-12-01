@@ -1,0 +1,54 @@
+--- a/HackTime.pro	2026-12-01 08:17:45.899503559 +0000
++++ b/HackTime.pro	2026-12-01 08:17:45.901198738 +0000
+@@ -1,4 +1,4 @@
+-QT += core gui widgets sql printsupport
++QT += core gui widgets sql printsupport network   # network : assistant IA du module Atelier
+ 
+ # Borne Arduino : nécessite le module Qt Serial Port.
+ # S'il n'est pas installé, l'application compile quand même (sans la borne).
+@@ -19,6 +19,10 @@
+ 
+ SOURCES += \
+     arduino.cpp \
++    assistantia.cpp \
++    atelierassistant.cpp \
++    atelierdata.cpp \
++    atelierui.cpp \
+     competition.cpp \
+     connection.cpp \
+     employe.cpp \
+@@ -31,6 +35,10 @@
+ 
+ HEADERS += \
+     arduino.h \
++    assistantia.h \
++    atelierassistant.h \
++    atelierdata.h \
++    atelierui.h \
+     competition.h \
+     connection.h \
+     employe.h \
+--- a/hacktime.cpp	2026-12-01 08:17:45.899964758 +0000
++++ b/hacktime.cpp	2026-12-01 08:17:45.901217825 +0000
+@@ -5,6 +5,8 @@
+ #include "statsemploye.h"
+ #include "arduino.h"
+ #include "participantui.h"
++#include "atelierassistant.h"
++#include "atelierui.h"
+ 
+ #include <QAction>
+ #include <QDate>
+@@ -2063,6 +2065,12 @@
+ 
+ void HackTime::initAtelier()
+ {
++    // Gestion des ateliers : CRUD de la page (atelierui.cpp) + assistant IA (atelierassistant.cpp).
++    // Les deux modules appartiennent à la fenêtre (parent Qt) : rien à libérer.
++    auto *crud = new ModuleAtelier(ui, this);
++    auto *assistant = new ModuleAtelierIA(ui, this);
++    connect(assistant, &ModuleAtelierIA::ateliersModifies, crud, &ModuleAtelier::recharger);
++    connect(assistant, &ModuleAtelierIA::formulairePreRempli, crud, &ModuleAtelier::formulairePreRempli);
+ }
+ 
+ // =====================================================================

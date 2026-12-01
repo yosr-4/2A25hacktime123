@@ -1,24 +1,25 @@
-#include "ateliermainwindow.h"
-#include "connexion.h"
+#include "hacktime.h"
+#include "connection.h"
 
 #include <QApplication>
+#include <QIcon>
 #include <QMessageBox>
-#include <QStatusBar>
 
 int main(int argc, char *argv[])
 {
     QApplication a(argc, argv);
-    a.setApplicationName("HackTimeAtelier");
-    a.setStyle("Fusion");   // rendu identique sur toutes les plateformes
+    a.setApplicationName("HackTime");
+    a.setStyle("Fusion");   // même rendu pour tous les modules
+    a.setWindowIcon(QIcon(":/images/icon.png"));
 
-    QString msg;
-    if (!Connexion::open(&msg)) {
-        QMessageBox::critical(nullptr, "Base de données", msg);
-        return 1;
-    }
+    // connexion commune à la base Oracle (classe Connection, Singleton)
+    Connection &c = Connection::createInstance();
+    if (c.createConnection())
+        QMessageBox::information(nullptr, "Base de données", "Connexion réussie.");
+    else
+        QMessageBox::critical(nullptr, "Base de données", "Échec de la connexion :\n" + c.lastError());
 
-    AtelierMainWindow w;
-    w.statusBar()->showMessage(msg);
+    HackTime w;
     w.show();
     return a.exec();
 }
