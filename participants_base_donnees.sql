@@ -12,7 +12,6 @@ ALTER TABLE participant ADD (statut VARCHAR2(20) DEFAULT 'INSCRIT');
 ALTER TABLE participant ADD (date_inscription DATE DEFAULT SYSDATE);
 ALTER TABLE participant ADD (nb_relances NUMBER DEFAULT 0);
 -- scénario Arduino (barrière d'accès) : date du dernier pointage (ajoutée aussi automatiquement par l'application)
-ALTER TABLE participant ADD (date_pointage DATE);
 COMMIT;
 
 -- Table d'historique (ce que chaque participant a fait) : créée aussi automatiquement par l'application.

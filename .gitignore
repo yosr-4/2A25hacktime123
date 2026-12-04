@@ -11,3 +11,6 @@ qrc_*.cpp
 debug/
 release/
 *.exe
+
+# Module Employés : identifiants Gmail (mot de passe d'application), jamais sur GitHub
+smtp.ini

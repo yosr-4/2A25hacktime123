@@ -5,7 +5,6 @@
 #include <QDate>
 #include <QDateTime>
 #include <QList>
-#include <QSet>
 #include <QSqlQuery>
 #include <QSqlQueryModel>
 
@@ -26,6 +25,7 @@ struct InfoParticipant {
     QString statut = "INSCRIT";      // INSCRIT, AFFECTE, VALIDE, INACTIF
     QDate   dateInscription;
     int     nbRelances = 0;
+    QString competition;             // type de compétition (ex : Développement) : jamais vide
 
     bool aEquipe() const { return idEquipe > 0; }
     QString nomComplet() const { return prenom + " " + nom; }
@@ -38,12 +38,13 @@ struct EvenementHistorique {
     QString   details;
 };
 
-// Résultat d'un pointage à la borne Arduino (barrière d'accès)
-enum class ResultatPointage { Accepte, StatutInsuffisant, DejaPointe, Introuvable, ErreurSql };
-struct InfoPointage {
-    ResultatPointage resultat = ResultatPointage::Introuvable;
-    QString nom;        // nom complet du participant
-    QString message;    // phrase prête à afficher
+// Bilan d'engagement de tous les participants (scénario Arduino : alerte sonore)
+struct BilanEngagement {
+    int total = 0;
+    int actifs = 0;       // Actif / Nouveau
+    int surveiller = 0;   // À surveiller
+    int risque = 0;       // À risque / Inactif
+    QString resume;       // phrase prête à afficher
 };
 
 class Participant {
@@ -62,11 +63,11 @@ public:
 
     // ---------- CRUD ----------
     bool ajouter(QString id, QString nom, QString prenom, QString email, QString telephone,
-                 QString idEquipe, QString competence, int niveau);
+                 QString idEquipe, QString competence, int niveau, QString competition = QString());
     QSqlQueryModel* afficher();
     bool supprimer(QString id);
     bool modifier(QString id, QString nom, QString prenom, QString email, QString telephone,
-                  QString idEquipe, QString competence, int niveau);
+                  QString idEquipe, QString competence, int niveau, QString competition = QString());
     QString derniereErreur() const { return m_derniereErreur; }
 
     // ---------- Recherche / statistiques (métiers de base) ----------
@@ -85,12 +86,10 @@ public:
     static int  prochainIdEquipe();
     static int  effectifEquipe(int idEquipe);
 
-    // ---------- Scénario Arduino : barrière d'accès (pointage à l'entrée) ----------
-    // Vérifie dans Oracle que le participant est « Validé » et pas déjà pointé aujourd'hui,
-    // puis enregistre l'entrée (UPDATE date_pointage + historique). Le résultat commande la barrière.
-    static InfoPointage pointer(const QString &id);
-    static int nombrePresentsAujourdhui();
-    static QSet<QString> idsPointesAujourdhui();
+    // ---------- Scénario Arduino : alerte sonore (buzzer) ----------
+    // Lit tous les participants dans Oracle, calcule leur score d'engagement (métier 2)
+    // et renvoie le bilan qui décide du son joué par le buzzer.
+    static BilanEngagement bilanEngagement();
 
     // ---------- Historique ----------
     static void journaliser(const QString &id, const QString &code, const QString &details = QString());

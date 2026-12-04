@@ -113,7 +113,11 @@ bool Competition::ajouter()
     gerer.prepare("INSERT INTO GERER (ID_EMPLOYE, ID_COMPETITION) "
                   "SELECT MIN(ID_EMPLOYE), :id FROM EMPLOYE HAVING MIN(ID_EMPLOYE) IS NOT NULL");
     gerer.bindValue(":id", id);
-    return executer(gerer, "Ajout dans GERER");
+    const bool ok = executer(gerer, "Ajout dans GERER");
+
+    // scénario Arduino : la nouvelle compétition reçoit un planning type dans la table PLANNING
+    creerPlanningParDefaut(id, dateDebut, dateFin);
+    return ok;
 }
 
 QSqlQueryModel *Competition::afficher()
@@ -236,4 +240,53 @@ bool Competition::changerStatut(int id, const QString &statut)
     query.bindValue(":statut", statutVersCode(statut));
     query.bindValue(":id", id);
     return executer(query, "Changement de statut");
+}
+
+// ---------------------------------------------------------------------
+// PLANNING (scénario Arduino : borne qui affiche le planning de chaque compétition)
+// ---------------------------------------------------------------------
+
+// planning lu dans Oracle (une ligne par jour), dans l'ordre des jours
+QVector<EtapePlanning> Competition::planning(int idCompetition)
+{
+    QVector<EtapePlanning> etapes;
+    QSqlQuery query;
+    query.prepare("SELECT JOUR, HEURE_DEBUT, HEURE_FIN, ACTIVITE, SALLE FROM PLANNING "
+                  "WHERE ID_COMPETITION = :id ORDER BY JOUR, HEURE_DEBUT");
+    query.bindValue(":id", idCompetition);
+    if (!executer(query, "Lecture du planning")) return etapes;   // table absente : liste vide
+    while (query.next()) {
+        EtapePlanning e;
+        e.jour = query.value(0).toInt();
+        e.heureDebut = query.value(1).toString().trimmed();
+        e.heureFin = query.value(2).toString().trimmed();
+        e.activite = query.value(3).toString().trimmed();
+        e.salle = query.value(4).toString().trimmed();
+        etapes.append(e);
+    }
+    return etapes;
+}
+
+// même planning type que le script planning_competition.sql : UNE ligne par jour
+//   jour 1 et jours suivants : CODING dans la salle de l'équipe (B1..B9)
+//   dernier jour (si la compétition dure plus d'un jour) : PITCH à l'AMPHI 3
+void Competition::creerPlanningParDefaut(int idCompetition, const QDate &debut, const QDate &fin)
+{
+    const int nbJours = qMax(1, int(debut.daysTo(fin)) + 1);
+    const QString salle = QString("B%1").arg(1 + idCompetition % 9);
+
+    for (int j = 1; j <= nbJours; ++j) {
+        const bool dernier = (j == nbJours && nbJours > 1);
+        QSqlQuery query;
+        query.prepare("INSERT INTO PLANNING (ID_PLANNING, ID_COMPETITION, JOUR, HEURE_DEBUT, HEURE_FIN, "
+                      "ACTIVITE, SALLE) SELECT NVL(MAX(ID_PLANNING), 0) + 1, :comp, :jour, :hd, :hf, :act, :salle "
+                      "FROM PLANNING");
+        query.bindValue(":comp", idCompetition);
+        query.bindValue(":jour", j);
+        query.bindValue(":hd", dernier ? "10:00" : "09:00");
+        query.bindValue(":hf", dernier ? "18:00" : "17:00");
+        query.bindValue(":act", dernier ? "PITCH" : "CODING");
+        query.bindValue(":salle", dernier ? "AMPHI 3" : salle);
+        if (!query.exec()) qDebug() << "Planning non créé :" << query.lastError().text();
+    }
 }

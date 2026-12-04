@@ -22,14 +22,16 @@ Participant::Participant(QString id, QString nom, QString prenom, QString email,
 // ======================= CRUD =======================
 
 bool Participant::ajouter(QString id, QString nom, QString prenom, QString email, QString telephone,
-                          QString idEquipe, QString competence, int niveau)
+                          QString idEquipe, QString competence, int niveau, QString competition)
 {
+    if (competition.trimmed().isEmpty()) competition = Metier::libelleCompetence(competence);
     const bool aEquipe = !idEquipe.trimmed().isEmpty();
 
     QSqlQuery query;
     query.prepare("INSERT INTO participant (id_participant, nom, prenom, email, telephone, id_equipe, "
-                  "competence, niveau, statut, nb_relances) "
-                  "VALUES (:id, :nom, :prenom, :email, :telephone, :equipe, :competence, :niveau, :statut, 0)");
+                  "competence, niveau, statut, nb_relances, competition) "
+                  "VALUES (:id, :nom, :prenom, :email, :telephone, :equipe, :competence, :niveau, :statut, 0, :comp)");
+    query.bindValue(":comp", competition);
 
     query.bindValue(":id", id.toInt());
     query.bindValue(":nom", nom);
@@ -81,8 +83,9 @@ bool Participant::supprimer(QString id) {
 }
 
 bool Participant::modifier(QString id, QString nom, QString prenom, QString email, QString telephone,
-                           QString idEquipe, QString competence, int niveau)
+                           QString idEquipe, QString competence, int niveau, QString competition)
 {
+    if (competition.trimmed().isEmpty()) competition = Metier::libelleCompetence(competence);
     const bool aEquipe = !idEquipe.trimmed().isEmpty();
 
     // Le statut suit automatiquement l'équipe (règle métier du workflow)
@@ -100,7 +103,7 @@ bool Participant::modifier(QString id, QString nom, QString prenom, QString emai
 
     QSqlQuery query;
     query.prepare("UPDATE participant SET nom = :nom, prenom = :prenom, email = :email, telephone = :telephone, "
-                  "id_equipe = :equipe, competence = :competence, niveau = :niveau, statut = :statut "
+                  "id_equipe = :equipe, competence = :competence, niveau = :niveau, statut = :statut, competition = :comp "
                   "WHERE id_participant = :id");
     query.bindValue(":nom", nom);
     query.bindValue(":prenom", prenom);
@@ -112,6 +115,7 @@ bool Participant::modifier(QString id, QString nom, QString prenom, QString emai
         query.bindValue(":equipe", QVariant(QMetaType(QMetaType::Int)));
     query.bindValue(":competence", competence);
     query.bindValue(":niveau", niveau);
+    query.bindValue(":comp", competition);
     query.bindValue(":statut", nouveauStatut.isEmpty() ? QString("INSCRIT") : nouveauStatut);
     query.bindValue(":id", id.toInt());
     if (!query.exec()) {
@@ -163,7 +167,7 @@ void Participant::assurerSchema()
         {"STATUT",           "statut VARCHAR2(20) DEFAULT 'INSCRIT'"},
         {"DATE_INSCRIPTION", "date_inscription DATE DEFAULT SYSDATE"},
         {"NB_RELANCES",      "nb_relances NUMBER DEFAULT 0"},
-        {"DATE_POINTAGE",    "date_pointage DATE"}        // scénario Arduino : dernier pointage à la barrière
+        {"COMPETITION",      "competition VARCHAR2(100)"}
     };
 
     for (const Col &c : colonnes) {
@@ -182,6 +186,19 @@ void Participant::assurerSchema()
             else
                 qDebug() << "assurerSchema : colonne ajoutée" << c.nom;
         }
+    }
+
+    // Participants déjà inscrits sans compétition : on leur donne celle de leur domaine (jamais vide)
+    {
+        QSqlQuery u;
+        const QStringList codes = Metier::codesCompetences();
+        for (const QString &code : codes) {
+            u.prepare("UPDATE participant SET competition = :l WHERE competition IS NULL AND competence = :c");
+            u.bindValue(":l", Metier::libelleCompetence(code));
+            u.bindValue(":c", code);
+            u.exec();
+        }
+        u.exec("UPDATE participant SET competition = 'Développement' WHERE competition IS NULL");
     }
 
     // Table d'historique (ce que chaque participant a fait)
@@ -209,7 +226,7 @@ QList<InfoParticipant> Participant::lister(const QString &recherche, int ordre)
     }
 
     QString sql = "SELECT id_participant, nom, prenom, email, telephone, id_equipe, competence, niveau, "
-                  "statut, date_inscription, nb_relances FROM participant";
+                  "statut, date_inscription, nb_relances, competition FROM participant";
     const QString texte = recherche.trimmed();
     if (!texte.isEmpty()) {
         sql += " WHERE UPPER(nom) LIKE :c OR UPPER(prenom) LIKE :c OR UPPER(email) LIKE :c"
@@ -241,6 +258,7 @@ QList<InfoParticipant> Participant::lister(const QString &recherche, int ordre)
         p.statut    = q.value(8).toString().isEmpty() ? QString("INSCRIT") : q.value(8).toString();
         p.dateInscription = q.value(9).toDate();
         p.nbRelances = q.value(10).isNull() ? 0 : q.value(10).toInt();
+        p.competition = q.value(11).toString().trimmed().isEmpty() ? Metier::libelleCompetence(p.competence) : q.value(11).toString();
         liste.append(p);
     }
     return liste;
@@ -320,69 +338,25 @@ int Participant::effectifEquipe(int idEquipe)
 
 // ======================= Historique =======================
 
-// ---------- Scénario Arduino : barrière d'accès ----------
-InfoPointage Participant::pointer(const QString &id)
+// ---------- Scénario Arduino : alerte sonore (buzzer) ----------
+BilanEngagement Participant::bilanEngagement()
 {
-    InfoPointage r;
-    QSqlQuery q;
-    q.prepare("SELECT nom, prenom, statut, TRUNC(date_pointage) FROM participant WHERE id_participant = :id");
-    q.bindValue(":id", id.toInt());
-    if (!q.exec()) {
-        qDebug() << "Erreur SQL pointer (lecture) :" << q.lastError().text();
-        r.resultat = ResultatPointage::ErreurSql;
-        r.message = "Erreur de base de données";
-        return r;
+    BilanEngagement b;
+    const QList<InfoParticipant> liste = lister(QString(), 0);
+    for (const InfoParticipant &p : liste) {
+        const QString cat = Metier::calculerEngagement(p).categorie;
+        ++b.total;
+        if (cat == "À risque" || cat == "Inactif") ++b.risque;
+        else if (cat == "À surveiller")            ++b.surveiller;
+        else                                        ++b.actifs;
     }
-    if (!q.next()) {
-        r.resultat = ResultatPointage::Introuvable;
-        r.message = "Participant introuvable";
-        return r;
-    }
-    r.nom = q.value(1).toString() + " " + q.value(0).toString();
-    const QString statut = q.value(2).toString();
-    const QDate dernier = q.value(3).toDate();
-
-    // Règle 1 : seuls les participants « Validé » (équipe d'au moins 4 membres) peuvent entrer
-    if (statut != "VALIDE") {
-        r.resultat = ResultatPointage::StatutInsuffisant;
-        r.message = QString("Accès refusé : statut « %1 » (il faut « Validé »)").arg(Metier::libelleStatut(statut));
-        journaliser(id, "REFUS", Metier::libelleStatut(statut));
-        return r;
-    }
-    // Règle 2 : une seule entrée par jour
-    if (dernier.isValid() && dernier == QDate::currentDate()) {
-        r.resultat = ResultatPointage::DejaPointe;
-        r.message = "Déjà pointé aujourd'hui";
-        return r;
-    }
-    // Entrée acceptée : UPDATE dans Oracle + historique
-    QSqlQuery u;
-    u.prepare("UPDATE participant SET date_pointage = SYSDATE WHERE id_participant = :id");
-    u.bindValue(":id", id.toInt());
-    if (!u.exec()) {
-        qDebug() << "Erreur SQL pointer (UPDATE) :" << u.lastError().text();
-        r.resultat = ResultatPointage::ErreurSql;
-        r.message = "Erreur de base de données";
-        return r;
-    }
-    journaliser(id, "POINTAGE", "Entrée à la barrière");
-    r.resultat = ResultatPointage::Accepte;
-    r.message = "Entrée validée : barrière ouverte";
-    return r;
-}
-
-int Participant::nombrePresentsAujourdhui()
-{
-    QSqlQuery q("SELECT COUNT(*) FROM participant WHERE TRUNC(date_pointage) = TRUNC(SYSDATE)");
-    return q.next() ? q.value(0).toInt() : 0;
-}
-
-QSet<QString> Participant::idsPointesAujourdhui()
-{
-    QSet<QString> ids;
-    QSqlQuery q("SELECT id_participant FROM participant WHERE TRUNC(date_pointage) = TRUNC(SYSDATE)");
-    while (q.next()) ids.insert(q.value(0).toString());
-    return ids;
+    if (b.total == 0)
+        b.resume = "Aucun participant";
+    else if (b.risque == 0 && b.surveiller == 0)
+        b.resume = QString("Tous les %1 participants sont engagés").arg(b.total);
+    else
+        b.resume = QString("%1 à risque, %2 à surveiller (sur %3)").arg(b.risque).arg(b.surveiller).arg(b.total);
+    return b;
 }
 
 void Participant::journaliser(const QString &id, const QString &code, const QString &details)
@@ -463,8 +437,6 @@ QString libelleEvenement(const EvenementHistorique &e)
     if (e.code == "AFFECTATION")  return QString("Affecté à l'équipe n° %1").arg(e.details);
     if (e.code == "STATUT")       return QString("Statut passé à « %1 »").arg(libelleStatut(e.details));
     if (e.code == "CERTIFICAT")   return "Certificat de participation délivré";
-    if (e.code == "POINTAGE")     return "Entrée pointée à la barrière (Arduino)";
-    if (e.code == "REFUS")        return QString("Entrée refusée à la barrière (statut « %1 »)").arg(e.details);
     if (e.code == "RELANCE")      return QString("Relance n° %1 reçue").arg(e.details.isEmpty() ? QString("?") : e.details);
     return e.code;
 }
@@ -606,7 +578,7 @@ static void finaliserEquipe(EquipeProposee &eq, int tailleMin, double niveauGlob
     eq.score = int(std::lround(scoreGroupe(eq.membres, tailleMin, niveauGlobal, nbComp)));
 }
 
-ResultatComposition composerEquipes(const QList<InfoParticipant> &tous, int tailleMin, int premierId)
+static ResultatComposition composerGroupe(const QList<InfoParticipant> &tous, int tailleMin, int premierId)
 {
     ResultatComposition res;
     if (tailleMin < 1) return res;
@@ -733,6 +705,25 @@ ResultatComposition composerEquipes(const QList<InfoParticipant> &tous, int tail
     }
 
     res.enAttente = pool;
+    return res;
+}
+
+// Les équipes sont composées à l'intérieur de chaque compétition (un participant ne change pas de compétition)
+ResultatComposition composerEquipes(const QList<InfoParticipant> &tous, int tailleMin, int premierId)
+{
+    QMap<QString, QList<InfoParticipant>> parComp;
+    for (const InfoParticipant &p : tous) parComp[p.competition].append(p);
+
+    ResultatComposition res;
+    int prochain = premierId;
+    for (auto it = parComp.constBegin(); it != parComp.constEnd(); ++it) {
+        ResultatComposition r = composerGroupe(it.value(), tailleMin, prochain);
+        for (const EquipeProposee &eq : r.equipes) {
+            res.equipes.append(eq);
+            if (!eq.existante) prochain = std::max(prochain, eq.idEquipe + 1);
+        }
+        res.enAttente.append(r.enAttente);
+    }
     return res;
 }
 

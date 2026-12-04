@@ -39,6 +39,12 @@ public:
     static bool changerResponsable(int idCompetition, int idEmploye);
     // confie à « nouveau » la place de « ancien » dans GERER
     static bool transfererGestion(int idCompetition, int ancien, int nouveau);
+
+    // Fiche d'un employé : compétitions dont il est le jury (COMPETITION.ID_JURY)
+    static QList<CompetitionGeree> jugeesPar(int idEmploye);
+    // nombre d'équipes inscrites / d'ateliers organisés, par ID_COMPETITION
+    static QMap<int, int> nombreEquipes();
+    static QMap<int, int> nombreAteliers();
 };
 
 struct Alerte
@@ -107,6 +113,15 @@ public:
     static int prochainId();
     static bool emailExiste(const QString &email, int saufId = 0);
     static bool loginExiste(const QString &login, int saufId = 0);
+    // mot de passe : 6 caractères minimum, avec des lettres et des chiffres
+    static bool motDePasseValide(const QString &mdp, QString *erreur = nullptr);
+
+    // Mot de passe oublié
+    static bool trouverParLoginOuEmail(const QString &saisie, Employe *resultat);
+    static bool changerMotDePasse(int id, const QString &mdp);
+
+    // Gestion que le compte peut ouvrir (colonne ACCES ; vide -> selon le rôle)
+    static QString acces(int id);
 
     // Recherche, tri et statistiques
     static QList<Employe> filtrer(const QList<Employe> &liste, const QString &recherche,

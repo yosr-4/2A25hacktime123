@@ -5,13 +5,14 @@
 // ============================================================================
 #include "participantui.h"
 #include "participant.h"
-#include "participantborne.h"
+#include "participantalerte.h"
 #include "ui_hacktime.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QCheckBox>
 #include <QTableWidget>
 #include <QHeaderView>
 #include <QFrame>
@@ -592,7 +593,7 @@ bool afficherFormulaire(QWidget *parent, bool modification, const InfoParticipan
     layout->setContentsMargins(25, 20, 25, 20);
     layout->setSpacing(4);
 
-    ChampSaisie fId, fNom, fPrenom, fEmail, fTel, fEquipe;
+    ChampSaisie fId, fNom, fPrenom, fEmail, fTel;
 
     if (!modification) {
         creerChamp(&dlg, layout, "ID Participant :", fId, "Chiffres uniquement",
@@ -607,12 +608,20 @@ bool afficherFormulaire(QWidget *parent, bool modification, const InfoParticipan
                "L'e-mail est obligatoire !", "E-mail invalide (ex : nom@domaine.com) !", emailValide);
     creerChamp(&dlg, layout, "Téléphone :", fTel, "8 chiffres",
                "Le téléphone est obligatoire !", "Le téléphone doit contenir exactement 8 chiffres !", telephoneValide);
-    creerChamp(&dlg, layout, "ID Équipe (facultatif) :", fEquipe, "Vide = pas d'équipe (4 à 6 membres par équipe)",
-               "", "L'ID équipe doit être un nombre positif !", equipeValide, true);
+    // (pas de champ « ID équipe » : l'équipe est attribuée par la composition d'équipes)
 
     QComboBox *cbCompetence = creerCombo(&dlg, layout, "Compétence principale :");
     for (const QString &code : Metier::codesCompetences())
         cbCompetence->addItem(Metier::libelleCompetence(code), code);
+    QComboBox *cbComp = creerCombo(&dlg, layout, "Compétition :");
+    {
+        QStringList noms;
+        QSqlQuery qc("SELECT NOM FROM COMPETITION ORDER BY NOM");
+        while (qc.next()) if (!qc.value(0).toString().trimmed().isEmpty()) noms << qc.value(0).toString();
+        for (const QString &code : Metier::codesCompetences())
+            if (!noms.contains(Metier::libelleCompetence(code))) noms << Metier::libelleCompetence(code);
+        for (const QString &n : noms) cbComp->addItem(n, n);
+    }
     QComboBox *cbNiveau = creerCombo(&dlg, layout, "Niveau :");
     for (int n = 1; n <= 3; ++n)
         cbNiveau->addItem(Metier::libelleNiveau(n), n);
@@ -622,7 +631,7 @@ bool afficherFormulaire(QWidget *parent, bool modification, const InfoParticipan
         fPrenom.edit->setText(init.prenom);
         fEmail.edit->setText(init.email);
         fTel.edit->setText(init.telephone);
-        fEquipe.edit->setText(init.aEquipe() ? QString::number(init.idEquipe) : QString());
+        { const int ic2 = cbComp->findData(init.competition); if (ic2 >= 0) cbComp->setCurrentIndex(ic2); }
         const int ic = cbCompetence->findData(init.competence);
         if (ic >= 0) cbCompetence->setCurrentIndex(ic);
         const int in = cbNiveau->findData(init.niveau);
@@ -646,7 +655,7 @@ bool afficherFormulaire(QWidget *parent, bool modification, const InfoParticipan
     QObject::connect(btnOk, &QPushButton::clicked, &dlg, [&]() {
         QList<ChampSaisie*> champs;
         if (!modification) champs << &fId;
-        champs << &fNom << &fPrenom << &fEmail << &fTel << &fEquipe;
+        champs << &fNom << &fPrenom << &fEmail << &fTel;
 
         QLineEdit *premierInvalide = nullptr;
         for (ChampSaisie *ch : champs) {
@@ -675,16 +684,14 @@ bool afficherFormulaire(QWidget *parent, bool modification, const InfoParticipan
         r.prenom = fPrenom.edit->text().trimmed();
         r.email = fEmail.edit->text();
         r.telephone = fTel.edit->text();
-        r.idEquipe = fEquipe.edit->text().trimmed().isEmpty() ? 0 : fEquipe.edit->text().toInt();
+        r.competition = cbComp->currentData().toString();
         r.competence = cbCompetence->currentData().toString();
         r.niveau = cbNiveau->currentData().toInt();
 
-        if (r.aEquipe()) {                                   // une équipe ne dépasse pas kMaxEquipe membres
+        if (false) {                                         // (l'équipe ne se saisit plus ici)
             int effectif = Participant::effectifEquipe(r.idEquipe);
             if (modification && init.idEquipe == r.idEquipe) effectif -= 1;
             if (effectif >= kMaxEquipe) {
-                fEquipe.montrer(QString("L'équipe %1 est complète (%2 membres maximum) !").arg(r.idEquipe).arg(kMaxEquipe));
-                fEquipe.edit->setFocus();
                 return;
             }
         }
@@ -1988,10 +1995,10 @@ bool genererCertificat(const InfoParticipant &part, const QString &fichier)
     // texte
     const QList<InfoParticipant> equipe = membresEquipe(part.idEquipe);
     QString texte = QString("a participé avec succès au hackathon HackTime au sein de l'équipe n° %1 (%2 membres), "
-                            "dans le domaine « %3 » (niveau %4). Ce certificat atteste son engagement et sa contribution "
+                            "dans la compétition « %3 » (niveau %4). Ce certificat atteste son engagement et sa contribution "
                             "tout au long de l'événement.")
                         .arg(part.idEquipe).arg(equipe.size())
-                        .arg(nomCompetenceAffiche(part), Metier::libelleNiveau(part.niveau).toLower());
+                        .arg(part.competition.isEmpty() ? nomCompetenceAffiche(part) : part.competition, Metier::libelleNiveau(part.niveau).toLower());
     f.setBold(false); f.setPixelSize(30); p.setFont(f);
     p.setPen(marine);
     p.drawText(QRectF(210, 520, L - 420, 140), Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap, texte);
@@ -2085,9 +2092,9 @@ bool genererCertificatModele(const InfoParticipant &part, const QString &fichier
     p.setFont(f);
     p.setPen(marine);
     const QString texte = QString("a participé avec succès au hackathon HackTime au sein de l'équipe n° %1 (%2 membres), "
-                                  "dans le domaine « %3 » (niveau %4). Ce certificat atteste son engagement.")
+                                  "dans la compétition « %3 » (niveau %4). Ce certificat atteste son engagement.")
                               .arg(part.idEquipe).arg(equipe.size())
-                              .arg(nomCompetenceAffiche(part), Metier::libelleNiveau(part.niveau).toLower());
+                              .arg(part.competition.isEmpty() ? nomCompetenceAffiche(part) : part.competition, Metier::libelleNiveau(part.niveau).toLower());
     p.drawText(QRectF(195, 492, L - 390, 140), Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap, texte);
 
     // identifiant et date, à droite des libellés « IDENTIFIANT : » et « DATE D'ÉMISSION : »
@@ -2246,19 +2253,13 @@ void ModuleParticipants::chargerDonneesSQL()
     // Recherche (nom, prénom, e-mail, téléphone, équipe) + tri choisi : tout est fait en SQL
     m_liste = Participant::lister(ui->searchBoxPart->text(), ui->comboTriPart->currentIndex());
     table->setRowCount(0);
-    const QSet<QString> presents = Participant::idsPointesAujourdhui();
 
     int row = 0;
     for (const InfoParticipant &p : m_liste) {
         table->insertRow(row);
 
         // L'ID n'est pas une colonne visible : il est stocké dans l'item "Participant" (Qt::UserRole)
-        const bool present = presents.contains(p.id);   // pointé aujourd'hui à la barrière Arduino
-        QTableWidgetItem *itemNom = new QTableWidgetItem((present ? QString("✔ ") : QString()) + p.nom + " " + p.prenom);
-        if (present) {
-            itemNom->setForeground(QColor("#15803d"));
-            itemNom->setToolTip("Présent : pointé aujourd'hui à la borne d'accès");
-        }
+        QTableWidgetItem *itemNom = new QTableWidgetItem(p.nom + " " + p.prenom);
         itemNom->setData(Qt::UserRole, p.id);
         table->setItem(row, 0, itemNom);
         table->setItem(row, 1, new QTableWidgetItem(p.email));
@@ -2269,9 +2270,9 @@ void ModuleParticipants::chargerDonneesSQL()
         table->setItem(row, 3, itemEquipe);
 
         // Compétition de l'équipe (lien avec le module Compétitions : EQUIPE -> COMPETITION)
-        const QString comp = p.aEquipe() ? nomCompetitionEquipe(p.idEquipe) : QString();
-        QTableWidgetItem *itemComp = new QTableWidgetItem(comp.isEmpty() ? QString("-") : comp);
-        itemComp->setToolTip(comp.isEmpty() ? QString("Pas de compétition (équipe non liée)") : comp);
+        const QString comp = p.competition.isEmpty() ? nomCompetenceAffiche(p) : p.competition;
+        QTableWidgetItem *itemComp = new QTableWidgetItem(comp);
+        itemComp->setToolTip(comp);
         table->setItem(row, 4, itemComp);
 
         // Statut (workflow) : Inscrit / Affecté / Validé / Inactif
@@ -2293,7 +2294,7 @@ void ModuleParticipants::chargerDonneesSQL()
     }
     updateCounters();
     showPage(currentPage);
-    majCarteBorne();
+    majCarteAlerte();
 }
 
 void ModuleParticipants::setupCustomUi()
@@ -2313,6 +2314,7 @@ void ModuleParticipants::setupCustomUi()
     table->setColumnCount(8);
     table->setHorizontalHeaderLabels({"Participant", "E-mail", "Téléphone", "Équipe", "Compétition", "Statut", "Engagement", "Actions"});
 
+    table->setColumnHidden(3, true);          // l'ID équipe n'est pas affiché (il reste visible dans les métiers : composition d'équipes, fiche)
     QHeaderView *h = table->horizontalHeader();
     h->setSectionResizeMode(QHeaderView::Interactive);
     h->setSectionResizeMode(0, QHeaderView::ResizeToContents);
@@ -2366,7 +2368,10 @@ void ModuleParticipants::setupCustomUi()
 
     // 2) Rappeler aux retardataires : score d'engagement, relances, escalade (métier 2)
     connect(ui->btnAction3Part, &QPushButton::clicked, this, [this]() {
-        if (relances(m_page)) chargerDonneesSQL();
+        if (relances(m_page)) {
+            chargerDonneesSQL();
+            alerteAutomatique(2);        // bilan d'engagement -> buzzer
+        }
     });
 
     // 3) Valider statut projet : workflow Inscrit → Affecté → Validé
@@ -2377,7 +2382,11 @@ void ModuleParticipants::setupCustomUi()
             return;
         }
         const InfoParticipant copie = *p;
-        if (changerStatut(m_page, copie)) chargerDonneesSQL();
+        if (changerStatut(m_page, copie)) {
+            chargerDonneesSQL();
+            for (const InfoParticipant &q : m_liste)        // le participant vient-il de passer « Validé » ?
+                if (q.id == copie.id && q.statut == "VALIDE" && copie.statut != "VALIDE") { alerteAutomatique(1); break; }
+        }
     });
 
     // 4) Rapport de progression (PDF)
@@ -2636,13 +2645,14 @@ void ModuleParticipants::onAjouterParticipantClicked()
         Participant part;
         const bool ok = part.ajouter(p.id, p.nom, p.prenom, p.email, p.telephone,
                                      p.aEquipe() ? QString::number(p.idEquipe) : QString(),
-                                     p.competence, p.niveau);
+                                     p.competence, p.niveau, p.competition);
         if (!ok) erreur = part.derniereErreur();
         return ok;
     });
     if (ajoute) {
         nouveauxInscritsCount++;
         chargerDonneesSQL();
+        alerteAutomatique(0);            // nouveau participant -> 1 bip court
     }
 }
 
@@ -2656,7 +2666,7 @@ void ModuleParticipants::onModifierParticipantClicked(int row)
         Participant part;
         const bool ok = part.modifier(n.id, n.nom, n.prenom, n.email, n.telephone,
                                       n.aEquipe() ? QString::number(n.idEquipe) : QString(),
-                                      n.competence, n.niveau);
+                                      n.competence, n.niveau, n.competition);
         if (!ok) erreur = part.derniereErreur();
         return ok;
     });
@@ -2725,14 +2735,14 @@ ModuleParticipants::ModuleParticipants(Ui::HackTime *interface, QWidget *fenetre
     Participant::assurerSchema();   // ajoute les colonnes / la table d'historique si besoin
     applyStyleSheet();
     setupCustomUi();
-    creerCarteBorne();
+    creerCarteAlerte();
     m_page->installEventFilter(this);   // rafraîchit la liste à chaque ouverture de la page
 }
 
 bool ModuleParticipants::eventFilter(QObject *watched, QEvent *event)
 {
     if (watched == m_page && event->type() == QEvent::Show) {
-        if (borne) borne->connecter();      // scénario Arduino : (re)connexion de la borne à l'ouverture
+        if (alerte) alerte->connecter();    // scénario Arduino : (re)connexion du buzzer à l'ouverture
         chargerDonneesSQL();
     }
     return QObject::eventFilter(watched, event);
@@ -2756,108 +2766,95 @@ void ModuleParticipants::applyStyleSheet()
 
 
 // =====================================================================
-// === SCÉNARIO ARDUINO : BARRIÈRE D'ACCÈS (pointage des participants) ==
+// === DEMI-SCÉNARIO ARDUINO : ALERTE SONORE D'ENGAGEMENT (output) =====
 // =====================================================================
-//  Potentiomètre -> choisit la ligne du tableau ; bouton ENTRER -> pointerSelection()
-//  Participant::pointer() décide dans Oracle ; la borne reçoit O / R / D.
+//  Qt -> Arduino uniquement. Les données viennent d'Oracle (Participant::bilanEngagement()),
+//  le BUZZER joue le son qui correspond (voir participantalerte.h).
 
-void ModuleParticipants::creerCarteBorne()
+void ModuleParticipants::creerCarteAlerte()
 {
-    borne = new BornePointage(this);
-    borne->connecter();
-    connect(borne, &BornePointage::positionChangee, this, &ModuleParticipants::selectionnerFraction);
-    connect(borne, &BornePointage::entrerDemande, this, [this]() { pointerSelection(true); });
+    alerte = new AlerteSonore(this);
+    alerte->connecter();
 
     QFrame *carte = new QFrame(m_page);
-    carte->setObjectName("carteBornePart");
-    carte->setStyleSheet("QFrame#carteBornePart { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }"
-                         "QFrame#carteBornePart QLabel { background: transparent; border: none; }");
+    carte->setObjectName("carteAlertePart");
+    carte->setStyleSheet("QFrame#carteAlertePart { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; }"
+                         "QFrame#carteAlertePart QLabel { background: transparent; border: none; }"
+                         "QFrame#carteAlertePart QCheckBox { background: transparent; color: #334155; font-size: 11px; }");
     QVBoxLayout *v = new QVBoxLayout(carte);
     v->setContentsMargins(10, 8, 10, 8);
     v->setSpacing(4);
 
-    QLabel *titre = new QLabel("🚪  Barrière d'accès (Arduino)", carte);
+    QLabel *titre = new QLabel("🔔  Alerte sonore (Arduino)", carte);
     titre->setStyleSheet("font-size: 12px; font-weight: bold; color: #0f172a;");
-    lblBorneEtat = new QLabel(carte);
-    lblBorneEtat->setStyleSheet("font-size: 11px;");
-    lblBornePresents = new QLabel(carte);
-    lblBornePresents->setStyleSheet("font-size: 12px; font-weight: bold; color: #15803d;");
-    lblBorneMessage = new QLabel("Sélectionnez un participant puis pointez son entrée.", carte);
-    lblBorneMessage->setStyleSheet("font-size: 11px; color: #64748b;");
-    lblBorneMessage->setWordWrap(true);
-    lblBorneMessage->setMinimumHeight(52);                       // 3 lignes de texte
-    lblBorneMessage->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    lblAlerteEtat = new QLabel(carte);
+    lblAlerteEtat->setStyleSheet("font-size: 11px;");
+    lblAlerteBilan = new QLabel("Bilan : cliquez sur « Vérifier l'engagement ».", carte);
+    lblAlerteBilan->setStyleSheet("font-size: 11px; font-weight: bold; color: #334155;");
+    lblAlerteBilan->setWordWrap(true);
+    lblAlerteMessage = new QLabel(carte);
+    lblAlerteMessage->setStyleSheet("font-size: 11px; color: #64748b;");
+    lblAlerteMessage->setWordWrap(true);
+    lblAlerteMessage->setMinimumHeight(30);
+    lblAlerteMessage->setAlignment(Qt::AlignLeft | Qt::AlignTop);
 
-    QPushButton *bouton = new QPushButton("✅  Pointer l'entrée", carte);
+    chkSonAuto = new QCheckBox("Son automatique", carte);
+    chkSonAuto->setChecked(true);
+    chkSonAuto->setToolTip("Joue un son à chaque ajout, validation de participant et envoi de relances");
+    chkSonAuto->setMinimumHeight(22);
+
+    QPushButton *bouton = new QPushButton("🔊  Vérifier l'engagement", carte);
     bouton->setCursor(Qt::PointingHandCursor);
-    bouton->setToolTip("Même traitement que le bouton ENTRER de la borne (utile sans carte Arduino)");
+    bouton->setMinimumHeight(36);
+    bouton->setToolTip("Lit Oracle, calcule le score d'engagement de chaque participant et joue le son correspondant");
     bouton->setStyleSheet("QPushButton { background-color: #ffffff; border: 1px solid #e2e8f0; padding: 8px 10px; border-radius: 8px;"
                           " text-align: left; color: #334155; font-size: 12px; font-weight: 500; }"
                           "QPushButton:hover { background-color: #f1f5f9; border-color: #cbd5e1; }");
-    connect(bouton, &QPushButton::clicked, this, [this]() { pointerSelection(false); });
+    connect(bouton, &QPushButton::clicked, this, [this]() { alerteEngagement(); });
 
     v->addWidget(titre);
-    v->addWidget(lblBorneEtat);
-    v->addWidget(lblBornePresents);
-    v->addWidget(lblBorneMessage);
+    v->addWidget(lblAlerteEtat);
+    v->addWidget(lblAlerteBilan);
+    v->addWidget(lblAlerteMessage);
+    v->addWidget(chkSonAuto);
     v->addWidget(bouton);
 
     // on place la carte dans « Actions rapides », avant le ressort final
     if (QVBoxLayout *vl = qobject_cast<QVBoxLayout *>(ui->actionsCardPart->layout()))
         vl->insertWidget(qMax(0, vl->count() - 1), carte);
-    majCarteBorne();
+    majCarteAlerte();
 }
 
-void ModuleParticipants::majCarteBorne()
+void ModuleParticipants::majCarteAlerte()
 {
-    if (!borne || !lblBorneEtat) return;
-    const bool ok = borne->estConnecte();
-    lblBorneEtat->setText((ok ? "● " : "○ ") + borne->etat());
-    lblBorneEtat->setStyleSheet(QString("font-size: 11px; color: %1;").arg(ok ? "#15803d" : "#94a3b8"));
-    lblBornePresents->setText(QString("Présents aujourd'hui : %1").arg(Participant::nombrePresentsAujourdhui()));
+    if (!alerte || !lblAlerteEtat) return;
+    const bool ok = alerte->estConnecte();
+    lblAlerteEtat->setText((ok ? "● " : "○ ") + alerte->etat());
+    lblAlerteEtat->setStyleSheet(QString("font-size: 11px; color: %1;").arg(ok ? "#15803d" : "#94a3b8"));
 }
 
-// potentiomètre : fraction 0..1 de la course -> ligne du tableau (toute la liste, toutes pages)
-void ModuleParticipants::selectionnerFraction(double fraction)
+// Bilan lu dans Oracle -> son (Risque > Surveiller > Normal)
+void ModuleParticipants::alerteEngagement()
 {
-    if (!table || m_liste.isEmpty()) return;
-    const int n = m_liste.size();
-    const int index = qBound(0, int(fraction * n), n - 1);
-    showPage(index / itemsPerPage + 1);
-    table->selectRow(index);
-    table->scrollToItem(table->item(index, 0));
+    if (!alerte) return;
+    const BilanEngagement b = Participant::bilanEngagement();
+    const NiveauAlerte a = AlerteSonore::niveauDuBilan(b);
+    alerte->jouer(a);
+
+    const char *couleur = (a == NiveauAlerte::Risque) ? "#b91c1c" : (a == NiveauAlerte::Surveiller ? "#b45309" : "#15803d");
+    lblAlerteBilan->setText(b.resume);
+    lblAlerteBilan->setStyleSheet(QString("font-size: 11px; font-weight: bold; color: %1;").arg(couleur));
+    lblAlerteMessage->setText(QString("Son joué : %1").arg(AlerteSonore::libelle(a)));
+    majCarteAlerte();
 }
 
-void ModuleParticipants::selectionnerParId(const QString &id)
+// type : 0 = nouveau participant ajouté, 1 = participant validé, 2 = relances envoyées (bilan complet)
+void ModuleParticipants::alerteAutomatique(int type)
 {
-    for (int i = 0; i < m_liste.size(); ++i) {
-        if (m_liste.at(i).id == id) {
-            showPage(i / itemsPerPage + 1);
-            table->selectRow(i);
-            return;
-        }
-    }
-}
-
-void ModuleParticipants::pointerSelection(bool depuisBorne)
-{
-    const InfoParticipant *p = participantDeLigne(ligneSelectionnee());
-    if (!p) {
-        lblBorneMessage->setText("Aucun participant sélectionné.");
-        lblBorneMessage->setStyleSheet("font-size: 11px; color: #b45309;");
-        if (!depuisBorne)
-            QMessageBox::information(m_page, "Barrière d'accès", "Cliquez d'abord sur la ligne d'un participant (ou tournez le potentiomètre).");
-        borne->repondre(ResultatPointage::Introuvable);
-        return;
-    }
-    const QString id = p->id;
-    const InfoPointage r = Participant::pointer(id);   // décision prise dans Oracle
-    borne->repondre(r.resultat);                        // la barrière s'ouvre ou reste fermée
-
-    const bool ok = (r.resultat == ResultatPointage::Accepte);
-    lblBorneMessage->setText(QString("%1 : %2").arg(r.nom, r.message));
-    lblBorneMessage->setStyleSheet(QString("font-size: 11px; color: %1;")
-        .arg(ok ? "#15803d" : (r.resultat == ResultatPointage::DejaPointe ? "#b45309" : "#b91c1c")));
-    chargerDonneesSQL();
-    selectionnerParId(id);
+    if (!alerte || !chkSonAuto || !chkSonAuto->isChecked()) return;
+    if (type == 2) { alerteEngagement(); return; }
+    const NiveauAlerte a = (type == 0) ? NiveauAlerte::Nouveau : NiveauAlerte::Valide;
+    alerte->jouer(a);
+    lblAlerteMessage->setText(QString("Son joué : %1").arg(AlerteSonore::libelle(a)));
+    majCarteAlerte();
 }

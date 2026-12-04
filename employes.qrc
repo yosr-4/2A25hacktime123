@@ -1,0 +1,6 @@
+<RCC>
+    <!-- Module Employés : modèle des e-mails avec code (mot de passe oublié, vérification) -->
+    <qresource prefix="/employes">
+        <file>emails/modele_code.html</file>
+    </qresource>
+</RCC>

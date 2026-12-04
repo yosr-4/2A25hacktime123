@@ -109,6 +109,75 @@ BEGIN
         END IF;
     END LOOP;
     DBMS_OUTPUT.PUT_LINE('4. Sequences recalees.');
+
+    -- ------------------------------------------------------------------
+    -- 5. Gestion des competitions : GERER (Employe n,n Competition)
+    --    les anciens responsables (COMPETITION.ID_EMPLOYE) sont recopies
+    -- ------------------------------------------------------------------
+    SELECT COUNT(*) INTO n FROM user_tables WHERE table_name = 'GERER';
+    IF n = 0 THEN
+        EXECUTE IMMEDIATE 'CREATE TABLE GERER (
+            ID_EMPLOYE     NUMBER NOT NULL
+                           CONSTRAINT FK_GERER_EMPLOYE REFERENCES EMPLOYE (ID_EMPLOYE) ON DELETE CASCADE,
+            ID_COMPETITION NUMBER NOT NULL
+                           CONSTRAINT FK_GERER_COMPETITION REFERENCES COMPETITION (ID_COMPETITION) ON DELETE CASCADE,
+            CONSTRAINT PK_GERER PRIMARY KEY (ID_EMPLOYE, ID_COMPETITION))';
+        DBMS_OUTPUT.PUT_LINE('5. Table GERER creee.');
+    ELSE
+        DBMS_OUTPUT.PUT_LINE('5. Table GERER : deja faite.');
+    END IF;
+    SELECT COUNT(*) INTO n FROM user_tab_columns WHERE table_name = 'COMPETITION' AND column_name = 'ID_EMPLOYE';
+    IF n > 0 THEN
+        EXECUTE IMMEDIATE 'INSERT INTO GERER (ID_EMPLOYE, ID_COMPETITION)
+                           SELECT C.ID_EMPLOYE, C.ID_COMPETITION FROM COMPETITION C
+                           WHERE C.ID_EMPLOYE IS NOT NULL AND NOT EXISTS
+                                 (SELECT 1 FROM GERER G WHERE G.ID_EMPLOYE = C.ID_EMPLOYE
+                                                          AND G.ID_COMPETITION = C.ID_COMPETITION)';
+        EXECUTE IMMEDIATE 'ALTER TABLE COMPETITION DROP COLUMN ID_EMPLOYE';
+        DBMS_OUTPUT.PUT_LINE('   responsables recopies dans GERER, colonne COMPETITION.ID_EMPLOYE retiree.');
+    END IF;
+
+    -- ------------------------------------------------------------------
+    -- 6. Notifications du module Employes : NOTIFICATION
+    -- ------------------------------------------------------------------
+    SELECT COUNT(*) INTO n FROM user_tables WHERE table_name = 'NOTIFICATION';
+    IF n = 0 THEN
+        EXECUTE IMMEDIATE 'CREATE TABLE NOTIFICATION (
+            ID_NOTIFICATION NUMBER        CONSTRAINT PK_NOTIFICATION PRIMARY KEY,
+            DATE_NOTIF      DATE          DEFAULT SYSDATE NOT NULL,
+            MODULE          VARCHAR2(20)  DEFAULT ''EMPLOYES'' NOT NULL,
+            ACTION          VARCHAR2(20)  NOT NULL
+                            CONSTRAINT CK_NOTIFICATION_ACTION CHECK (ACTION IN
+                            (''AJOUT'', ''MODIFICATION'', ''SUPPRESSION'', ''AFFECTATION'', ''MOT_DE_PASSE'')),
+            MESSAGE         VARCHAR2(300) NOT NULL,
+            AUTEUR          VARCHAR2(30),
+            LU              NUMBER(1)     DEFAULT 0 NOT NULL
+                            CONSTRAINT CK_NOTIFICATION_LU CHECK (LU IN (0, 1)))';
+        DBMS_OUTPUT.PUT_LINE('6. Table NOTIFICATION creee.');
+    ELSE
+        DBMS_OUTPUT.PUT_LINE('6. Table NOTIFICATION : deja faite.');
+    END IF;
+    SELECT COUNT(*) INTO n FROM user_sequences WHERE sequence_name = 'SEQ_NOTIFICATION';
+    IF n = 0 THEN
+        EXECUTE IMMEDIATE 'SELECT NVL(MAX(ID_NOTIFICATION), 0) + 1 FROM NOTIFICATION' INTO n;
+        EXECUTE IMMEDIATE 'CREATE SEQUENCE SEQ_NOTIFICATION START WITH ' || n || ' INCREMENT BY 1 NOCACHE';
+    END IF;
+    EXECUTE IMMEDIATE q'[
+        CREATE OR REPLACE TRIGGER TRG_NOTIFICATION_ID
+        BEFORE INSERT ON NOTIFICATION FOR EACH ROW
+        BEGIN
+            IF :NEW.ID_NOTIFICATION IS NULL THEN
+                SELECT SEQ_NOTIFICATION.NEXTVAL INTO :NEW.ID_NOTIFICATION FROM DUAL;
+            END IF;
+        END;]';
+
+    -- ------------------------------------------------------------------
+    -- 7. Triggers recompiles (les sequences recreees a l'etape 4 les rendent INVALID)
+    -- ------------------------------------------------------------------
+    FOR t IN (SELECT object_name FROM user_objects WHERE object_type = 'TRIGGER' AND status = 'INVALID') LOOP
+        EXECUTE IMMEDIATE 'ALTER TRIGGER ' || t.object_name || ' COMPILE';
+    END LOOP;
+    DBMS_OUTPUT.PUT_LINE('7. Triggers recompiles.');
 END;
 /
 
@@ -119,4 +188,6 @@ COMMIT;
 -- SELECT LOGIN, MDP, ROLE, ACCES FROM EMPLOYE ORDER BY ID_EMPLOYE;
 -- DESC COMPETITION;            -> ID_JURY
 -- SELECT constraint_name, constraint_type FROM user_constraints WHERE table_name = 'COMPETITION';
+-- SELECT * FROM GERER;                                       -> responsables des competitions
+-- SELECT * FROM NOTIFICATION ORDER BY DATE_NOTIF DESC;       -> journal du module Employes
 -- =====================================================================
