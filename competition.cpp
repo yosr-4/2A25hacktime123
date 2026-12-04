@@ -267,26 +267,41 @@ QVector<EtapePlanning> Competition::planning(int idCompetition)
     return etapes;
 }
 
-// même planning type que le script planning_competition.sql : UNE ligne par jour
-//   jour 1 et jours suivants : CODING dans la salle de l'équipe (B1..B9)
-//   dernier jour (si la compétition dure plus d'un jour) : PITCH à l'AMPHI 3
+// même planning type que le script planning_competition.sql : UNE ligne par jour,
+// avec une activité différente selon le jour :
+//   1 jour            : HACKATHON  (salle B1..B9)  9h-18h
+//   jour 1            : LANCEMENT  (AMPHI 1)       9h-17h
+//   jours du milieu   : CODING (B1..B9) 9h-17h -> ATELIERS (LAB 2) 10h-16h
+//                       -> MENTORAT (C3) 14h-18h -> TESTS (B1..B9) 9h-18h -> CODING...
+//   dernier jour      : PITCH      (AMPHI 3)       10h-18h
 void Competition::creerPlanningParDefaut(int idCompetition, const QDate &debut, const QDate &fin)
 {
     const int nbJours = qMax(1, int(debut.daysTo(fin)) + 1);
     const QString salle = QString("B%1").arg(1 + idCompetition % 9);
 
     for (int j = 1; j <= nbJours; ++j) {
-        const bool dernier = (j == nbJours && nbJours > 1);
+        QString activite, lieu, hd, hf;
+        if (nbJours == 1)        { activite = "HACKATHON"; lieu = salle;     hd = "09:00"; hf = "18:00"; }
+        else if (j == 1)         { activite = "LANCEMENT"; lieu = "AMPHI 1"; hd = "09:00"; hf = "17:00"; }
+        else if (j == nbJours)   { activite = "PITCH";     lieu = "AMPHI 3"; hd = "10:00"; hf = "18:00"; }
+        else {
+            switch ((j - 2) % 4) {
+            case 0:  activite = "CODING";   lieu = salle;   hd = "09:00"; hf = "17:00"; break;
+            case 1:  activite = "ATELIERS"; lieu = "LAB 2"; hd = "10:00"; hf = "16:00"; break;
+            case 2:  activite = "MENTORAT"; lieu = "C3";    hd = "14:00"; hf = "18:00"; break;
+            default: activite = "TESTS";    lieu = salle;   hd = "09:00"; hf = "18:00"; break;
+            }
+        }
         QSqlQuery query;
         query.prepare("INSERT INTO PLANNING (ID_PLANNING, ID_COMPETITION, JOUR, HEURE_DEBUT, HEURE_FIN, "
                       "ACTIVITE, SALLE) SELECT NVL(MAX(ID_PLANNING), 0) + 1, :comp, :jour, :hd, :hf, :act, :salle "
                       "FROM PLANNING");
         query.bindValue(":comp", idCompetition);
         query.bindValue(":jour", j);
-        query.bindValue(":hd", dernier ? "10:00" : "09:00");
-        query.bindValue(":hf", dernier ? "18:00" : "17:00");
-        query.bindValue(":act", dernier ? "PITCH" : "CODING");
-        query.bindValue(":salle", dernier ? "AMPHI 3" : salle);
+        query.bindValue(":hd", hd);
+        query.bindValue(":hf", hf);
+        query.bindValue(":act", activite);
+        query.bindValue(":salle", lieu);
         if (!query.exec()) qDebug() << "Planning non créé :" << query.lastError().text();
     }
 }

@@ -5,7 +5,8 @@
 --  La borne Arduino affiche le nom de la compétition en cours et, toutes les
 --  5 secondes, le planning d'un jour (Qt fait le SELECT et envoie au LCD).
 --  SQL Developer : connexion hackathon -> Fichier > Ouvrir ce fichier -> F5
---  On peut le lancer plusieurs fois : les données déjà saisies sont gardées.
+--  On peut le lancer plusieurs fois : les plannings modifiés à la main sont gardés
+--  (seul l'ancien planning type « CODING / PITCH » est remplacé).
 -- =====================================================================
 SET SERVEROUTPUT ON
 
@@ -16,6 +17,7 @@ DECLARE
     v_debut DATE;
     v_fin   DATE;
     v_jours NUMBER;
+    v_salle VARCHAR2(10);
     v_total NUMBER := 0;
 
     -- ajoute le planning d'un jour (ID = plus grand ID + 1)
@@ -60,9 +62,21 @@ BEGIN
         DBMS_OUTPUT.PUT_LINE('2. Contrainte UQ_PLANNING_JOUR ajoutee.');
     END IF;
 
-    -- 3. planning type (une ligne par jour) pour chaque compétition qui n'en a pas
-    --    tous les jours : CODING dans la salle B1..B9, 9h-17h
-    --    dernier jour (compétition de plusieurs jours) : PITCH à l'AMPHI 3, 10h-18h
+    -- 3. ancien planning type (seulement CODING / PITCH) : refait avec des activités variées
+    EXECUTE IMMEDIATE 'DELETE FROM PLANNING WHERE ID_COMPETITION IN
+                       (SELECT ID_COMPETITION FROM PLANNING GROUP BY ID_COMPETITION
+                        HAVING SUM(CASE WHEN ACTIVITE IN (''CODING'', ''PITCH'') THEN 0 ELSE 1 END) = 0)';
+    IF SQL%ROWCOUNT > 0 THEN
+        DBMS_OUTPUT.PUT_LINE('3. Ancien planning CODING/PITCH remplace (' || SQL%ROWCOUNT || ' lignes).');
+    END IF;
+
+    -- 4. planning type (une ligne par jour, activité différente selon le jour)
+    --    pour chaque compétition qui n'en a pas :
+    --      1 jour          : HACKATHON (B1..B9) 9h-18h
+    --      jour 1          : LANCEMENT (AMPHI 1) 9h-17h
+    --      jours du milieu : CODING (B1..B9) 9h-17h, ATELIERS (LAB 2) 10h-16h,
+    --                        MENTORAT (C3) 14h-18h, TESTS (B1..B9) 9h-18h, puis on recommence
+    --      dernier jour    : PITCH (AMPHI 3) 10h-18h
     OPEN cur FOR 'SELECT C.ID_COMPETITION, C.DATE_DEBUT, C.DATE_FIN FROM COMPETITION C
                   WHERE NOT EXISTS (SELECT 1 FROM PLANNING P WHERE P.ID_COMPETITION = C.ID_COMPETITION)
                   ORDER BY C.ID_COMPETITION';
@@ -70,17 +84,28 @@ BEGIN
         FETCH cur INTO v_id, v_debut, v_fin;
         EXIT WHEN cur%NOTFOUND;
         v_jours := GREATEST(TRUNC(v_fin) - TRUNC(v_debut) + 1, 1);
+        v_salle := 'B' || TO_CHAR(1 + MOD(v_id, 9));
         FOR j IN 1 .. v_jours LOOP
-            IF j = v_jours AND v_jours > 1 THEN
+            IF v_jours = 1 THEN
+                jour(v_id, j, '09:00', '18:00', 'HACKATHON', v_salle);
+            ELSIF j = 1 THEN
+                jour(v_id, j, '09:00', '17:00', 'LANCEMENT', 'AMPHI 1');
+            ELSIF j = v_jours THEN
                 jour(v_id, j, '10:00', '18:00', 'PITCH', 'AMPHI 3');
+            ELSIF MOD(j - 2, 4) = 0 THEN
+                jour(v_id, j, '09:00', '17:00', 'CODING', v_salle);
+            ELSIF MOD(j - 2, 4) = 1 THEN
+                jour(v_id, j, '10:00', '16:00', 'ATELIERS', 'LAB 2');
+            ELSIF MOD(j - 2, 4) = 2 THEN
+                jour(v_id, j, '14:00', '18:00', 'MENTORAT', 'C3');
             ELSE
-                jour(v_id, j, '09:00', '17:00', 'CODING', 'B' || TO_CHAR(1 + MOD(v_id, 9)));
+                jour(v_id, j, '09:00', '18:00', 'TESTS', v_salle);
             END IF;
         END LOOP;
         v_total := v_total + 1;
     END LOOP;
     CLOSE cur;
-    DBMS_OUTPUT.PUT_LINE('3. Planning cree pour ' || v_total || ' competition(s).');
+    DBMS_OUTPUT.PUT_LINE('4. Planning cree pour ' || v_total || ' competition(s).');
     COMMIT;
 END;
 /

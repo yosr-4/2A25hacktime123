@@ -13,10 +13,10 @@ Composants : écran LCD 16x2 (16 broches) seulement. Pas de bouton, pas de buzze
   - Ligne 1 du LCD : nom de la compétition en cours.
   - Ligne 2 : planning d'un jour ; elle change toutes les 5 secondes.
         AI FOR GOODD
-        JOUR 1 CODING SALLE B1 9H-17H
+        JOUR 1 LANCEMENT SALLE AMPHI 1 9H-17H
     5 secondes plus tard :
         AI FOR GOODD
-        JOUR 2 PITCH SALLE AMPHI 3 10H-18H
+        JOUR 2 CODING SALLE B1 9H-17H
     ... et ainsi de suite pour tous les jours, puis on recommence au jour 1.
   - Une ligne de plus de 16 caractères défile de droite à gauche.
   - Compétition en cours = statut « En cours » ou date du jour entre la date
@@ -33,7 +33,7 @@ Composants : écran LCD 16x2 (16 broches) seulement. Pas de bouton, pas de buzze
         SELECT JOUR, HEURE_DEBUT, HEURE_FIN, ACTIVITE, SALLE FROM PLANNING
         WHERE ID_COMPETITION = :id ORDER BY JOUR, HEURE_DEBUT
    3. Qt envoie le jour suivant à Arduino :
-        C|AI FOR GOODD|JOUR 1 CODING SALLE B1 9H-17H
+        C|AI FOR GOODD|JOUR 1 LANCEMENT SALLE AMPHI 1 9H-17H
    4. Arduino lit la ligne et l'affiche sur le LCD.
   Une compétition ajoutée dans l'application reçoit automatiquement un
   planning type (Competition::creerPlanningParDefaut). Le planning peut être
@@ -45,6 +45,12 @@ Composants : écran LCD 16x2 (16 broches) seulement. Pas de bouton, pas de buzze
     JOUR, HEURE_DEBUT, HEURE_FIN, ACTIVITE, SALLE
     UNIQUE (ID_COMPETITION, JOUR) : une ligne par jour de compétition.
   Relation : une compétition a un planning par jour (1,n).
+  Planning type (activité différente selon le jour) :
+    1 jour : HACKATHON (B1..B9) 9h-18h
+    jour 1 : LANCEMENT (AMPHI 1) 9h-17h
+    jours du milieu : CODING (B1..B9) 9h-17h, ATELIERS (LAB 2) 10h-16h,
+                      MENTORAT (C3) 14h-18h, TESTS (B1..B9) 9h-18h, puis on recommence
+    dernier jour : PITCH (AMPHI 3) 10h-18h
 
 5. COMPOSANTS
   - Arduino Uno (ou clone CH340)
