@@ -30,7 +30,16 @@
 class QLabel;
 class QMenu;
 class QTimer;
+class QSystemTrayIcon;
 class StatsWidget;
+
+// Module Employés : compétition proche (rappel « aujourd'hui / demain / dans 2 jours »)
+struct RappelCompetitionEmp
+{
+    CompetitionGeree competition;
+    int jours;       // 0, 1 ou 2 jours avant le début
+    QString role;    // « responsable », « jury » ou « administration »
+};
 
 class QPainter;
 class QPropertyAnimation;
@@ -226,6 +235,12 @@ private:
     QString auteurEmp() const;                                        // login du compte connecté
     QWidget *panneauNotificationsEmp(const QList<Alerte> &alertes, int nonLues);   // contenu de la cloche
     QString descriptionFiltresEmp() const;                            // filtres rappelés dans les exports
+    void preparerNotificationsWindowsEmp();                           // icône dans la barre des tâches
+    void notificationWindowsEmp(const QString &titre, const QString &message, bool alerte = false);
+    void afficherFenetreEmp();                                        // ramène HackTime au premier plan
+    // compétitions qui commencent dans 0, 1 ou 2 jours et qui concernent le compte connecté
+    QList<RappelCompetitionEmp> competitionsProchesEmp() const;
+    void verifierRappelsEmp();                                        // rappels Windows (une fois par jour)
 
     Employe Etmp;                              // objet utilisé pour appeler supprimer()
     QList<Employe> m_employes;                  // employés lus dans la base
@@ -246,6 +261,8 @@ private:
     StatsWidget *m_statsEmp = nullptr;          // graphique de l'onglet Statistiques
     QTimer *m_timerNotifEmp = nullptr;          // vérifie les nouvelles notifications
     int m_dernierIdNotifEmp = 0;                // dernière notification déjà signalée
+    QSystemTrayIcon *m_trayEmp = nullptr;       // notifications Windows (zone de notification)
+    bool m_notifsWindowsEmp = true;             // réglage « Notifications Windows » (QSettings)
 };
 
 #endif // HACKTIME_H

@@ -3,6 +3,7 @@
 #include <QDate>
 #include <QDateTime>
 #include <QFile>
+#include <QLocale>
 #include <QPageLayout>
 #include <QPageSize>
 #include <QPrinter>
@@ -103,39 +104,6 @@ QString esc(const QString &texte)
     return texte.toHtmlEscaped();
 }
 
-// couleurs (fond, texte) d'un rôle ou d'un état de charge
-void couleurs(const QString &libelle, QString *fond, QString *texte)
-{
-    if (libelle == "Administrateur" || libelle == "Libre") {
-        *fond = "#e2ebff"; *texte = "#1a5ae8";
-    } else if (libelle == "Organisateur" || libelle == "Normal") {
-        *fond = "#dcf5e5"; *texte = "#1c9552";
-    } else if (libelle == "Jury" || libelle == "Complet") {
-        *fond = "#fff0dc"; *texte = "#a85f00";
-    } else if (libelle == "En alerte") {
-        *fond = "#fde5e5"; *texte = "#d33a3a";
-    } else {
-        *fond = "#eef1f6"; *texte = "#5d6880";
-    }
-}
-
-QString pastille(const QString &libelle)
-{
-    QString fond, texte;
-    couleurs(libelle, &fond, &texte);
-    return QString("<span style=\"background-color:%1;color:%2;font-weight:bold;\">&nbsp;%3&nbsp;</span>")
-        .arg(fond, texte, esc(libelle));
-}
-
-// une carte d'indicateur (valeur + libellé)
-QString carte(const QString &valeur, const QString &libelle, const QString &couleur)
-{
-    return QString("<td width=\"16%\" bgcolor=\"#f5f8ff\" style=\"padding:10px;\">"
-                   "<span style=\"font-size:20pt;font-weight:bold;color:%1;\">%2</span><br>"
-                   "<span style=\"font-size:8pt;color:#5a6782;\">%3</span></td>")
-        .arg(couleur, valeur, esc(libelle));
-}
-
 // en-tête de tableau ; largeurs : pourcentage de chaque colonne
 QString enTeteTableau(const QStringList &colonnes, const QList<int> &largeurs)
 {
@@ -149,191 +117,215 @@ QString enTeteTableau(const QStringList &colonnes, const QList<int> &largeurs)
 
 } // namespace
 
-// Fiche PDF d'un seul employé : uniquement ses données (rien sur les autres employés)
+// Contrat de travail PDF d'un seul employé : uniquement ses données (rien sur les autres employés).
+// Seules les informations présentes dans la base sont utilisées (aucun salaire ni date inventés).
 bool RapportEmploye::exporterFichePdf(const Employe &e, const QString &chemin)
 {
-    const QString maintenant = QDateTime::currentDateTime().toString("dd/MM/yyyy à HH:mm");
-    const QList<CompetitionGeree> gerees = [&]() {
-        QList<CompetitionGeree> liste;
-        for (int i = 0; i < competitions.size(); ++i) {
-            if (competitions.at(i).responsables.contains(e.getId()))
-                liste << competitions.at(i);
-        }
-        return liste;
-    }();
+    const QDate aujourdhui = QDate::currentDate();
+    const QString dateLongue = QLocale(QLocale::French).toString(aujourdhui, "d MMMM yyyy");
+    QList<CompetitionGeree> gerees;
+    for (int i = 0; i < competitions.size(); ++i) {
+        if (competitions.at(i).responsables.contains(e.getId()))
+            gerees << competitions.at(i);
+    }
     const QList<CompetitionGeree> jury = CompetitionGeree::jugeesPar(e.getId());
     const QMap<int, int> equipes = CompetitionGeree::nombreEquipes();
     const QMap<int, int> ateliers = CompetitionGeree::nombreAteliers();
-    const QList<Notification> historique = Notification::historiqueDe(e.getLogin(), e.nomComplet(), 12);
+    const QList<Notification> historique = Notification::historiqueDe(e.getLogin(), e.nomComplet(), 10);
     const int actives = Employe::charge(e.getId(), competitions);
     const QString etat = categorie(e);
-    QString acces = Employe::acces(e.getId());
     const QMap<QString, QString> libellesAcces = {
-        {"TOUT", "Toute l'application"}, {"COMPETITIONS", "Gestion des compétitions"},
-        {"EQUIPES", "Gestion des équipes"}, {"PARTICIPANTS", "Gestion des participants"},
-        {"ATELIERS", "Gestion des ateliers"}, {"EMPLOYES", "Gestion des employés"}};
-    acces = libellesAcces.value(acces, acces.isEmpty() ? QString("Selon le rôle") : acces);
-    int totalEquipes = 0, totalAteliers = 0;
-    for (int i = 0; i < gerees.size(); ++i) {
-        totalEquipes += equipes.value(gerees.at(i).id);
-        totalAteliers += ateliers.value(gerees.at(i).id);
-    }
+        {"TOUT", "l'ensemble de l'application"}, {"COMPETITIONS", "la gestion des compétitions"},
+        {"EQUIPES", "la gestion des équipes"}, {"PARTICIPANTS", "la gestion des participants"},
+        {"ATELIERS", "la gestion des ateliers"}, {"EMPLOYES", "la gestion des employés"}};
+    const QString codeAcces = Employe::acces(e.getId());
+    const QString acces = libellesAcces.value(codeAcces, "les fonctions prévues pour son rôle");
+    // référence du contrat : initiales + date (l'identifiant interne n'est pas affiché)
+    const QString reference = QString("HT-CT-%1-%2").arg(aujourdhui.toString("yyyyMMdd"), e.initiales());
 
-    QString html;
-    // ---- en-tête
-    html += QString("<table width=\"100%\" cellspacing=\"0\" cellpadding=\"14\"><tr>"
-                    "<td bgcolor=\"%1\"><span style=\"font-size:22pt;font-weight:bold;color:#ffffff;\">Hack</span>"
-                    "<span style=\"font-size:22pt;font-weight:bold;color:#f07c1b;\">Time</span><br>"
-                    "<span style=\"font-size:8pt;color:#aeb8c9;\">GESTION INTELLIGENTE DE HACKATHONS</span></td>"
-                    "<td bgcolor=\"%1\" align=\"right\"><span style=\"font-size:15pt;font-weight:bold;color:#ffffff;\">"
-                    "Fiche employé</span><br>"
-                    "<span style=\"font-size:8.5pt;color:#c4ccda;\">Éditée le %2 par %3</span></td>"
-                    "</tr></table>"
-                    "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\"><tr>"
-                    "<td bgcolor=\"%4\" height=\"4\" style=\"font-size:1pt;\"></td></tr></table>")
-                .arg(MARINE, maintenant, esc(auteur), BLEU);
-
-    // ---- identité
-    html += QString("<table width=\"100%\" cellspacing=\"0\" cellpadding=\"12\" style=\"margin-top:10px;\"><tr>"
-                    "<td width=\"13%\" nowrap bgcolor=\"#e2ebff\" align=\"center\" valign=\"middle\">"
-                    "<span style=\"font-size:24pt;font-weight:bold;color:%1;\">%2</span></td>"
-                    "<td bgcolor=\"#f5f8ff\" valign=\"middle\">"
-                    "<span style=\"font-size:18pt;font-weight:bold;color:#0f1a38;\">%3</span>&nbsp;&nbsp;%4&nbsp;%5<br>"
-                    "<span style=\"font-size:9.5pt;color:#5a6782;\">%6</span></td></tr></table>")
-                .arg(BLEU, esc(e.initiales()), esc(e.nomComplet()), pastille(e.libelleRole()), pastille(etat),
-                     esc(e.getEmail()));
-
-    html += "<p style=\"font-size:13pt;font-weight:bold;color:#111b2b;\">1. Informations du compte</p>"
-            "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"7\">";
-    const QList<QPair<QString, QString> > infos = {
-        {"Nom", e.getNom()}, {"Prénom", e.getPrenom()}, {"Adresse e-mail", e.getEmail()},
-        {"Login (connexion)", e.getLogin()}, {"Rôle", e.libelleRole()}, {"Accès dans l'application", acces},
-        {"Peut gérer des compétitions", e.peutGerer() ? QString("Oui") : QString("Non (membre du jury)")}};
-    for (int i = 0; i < infos.size(); ++i) {
-        const QString fond = (i % 2 == 0) ? "#f6f8fc" : "#ffffff";
-        html += QString("<tr><td width=\"30%\" bgcolor=\"%1\" style=\"font-size:9pt;color:#5a6782;\">%2</td>"
-                        "<td bgcolor=\"%1\" style=\"font-size:9.5pt;font-weight:bold;color:#0f1a38;\">%3</td></tr>")
-                    .arg(fond, esc(infos.at(i).first), esc(infos.at(i).second));
-    }
-    html += "</table>";
-
-    // ---- indicateurs personnels
-    html += "<p style=\"font-size:13pt;font-weight:bold;color:#111b2b;\">2. Indicateurs</p>"
-            "<table width=\"100%\" cellspacing=\"6\" cellpadding=\"0\"><tr>";
-    html += carte(QString::number(gerees.size()), "Compétitions gérées", BLEU);
-    html += carte(QString::number(actives), "Compétitions actives", "#7a4be0");
-    html += carte(QString("%1 / %2").arg(actives).arg(Employe::MAX_ACTIVES), "Charge de gestion",
-                  etat == "En alerte" ? "#d33a3a" : (etat == "Complet" ? "#a85f00" : "#1c9552"));
-    html += carte(QString::number(jury.size()), "Compétitions jugées", "#a85f00");
-    html += carte(QString::number(totalEquipes), "Équipes dans ses compétitions", "#1c9552");
-    html += carte(QString::number(totalAteliers), "Ateliers dans ses compétitions", "#0fa3b1");
-    html += "</tr></table>";
-
-    // jauge de charge
-    const int pourcent = qMin(100, actives * 100 / Employe::MAX_ACTIVES);
-    const QString couleurJauge = etat == "En alerte" ? "#d33a3a" : (etat == "Complet" ? "#ff8c1a" : "#1c9552");
-    html += QString("<p style=\"font-size:9.5pt;color:#0f1a38;\"><b>Charge actuelle : %1</b> — %2 compétition(s) "
-                    "active(s) sur %3 autorisée(s).</p>"
-                    "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\"><tr>"
-                    "<td width=\"%4%\" bgcolor=\"%5\" style=\"font-size:9pt;\">&nbsp;</td>"
-                    "<td width=\"%6%\" bgcolor=\"#eef2f9\" style=\"font-size:9pt;\">&nbsp;</td></tr></table>")
-                .arg(esc(etat)).arg(actives).arg(Employe::MAX_ACTIVES)
-                .arg(qMax(1, pourcent)).arg(couleurJauge).arg(100 - qMax(1, pourcent));
-
-    const QList<Alerte> alertes = Employe::alertes(QList<Employe>() << e, competitions);
-    if (alertes.isEmpty()) {
-        html += "<table width=\"100%\" cellpadding=\"8\" style=\"margin-top:8px;\"><tr><td bgcolor=\"#dcf5e5\" "
-                "style=\"color:#1c9552;\">✔ Aucune alerte de charge pour cet employé.</td></tr></table>";
+    QString fonction;
+    QString missions;
+    if (e.getRole() == "ADMINISTRATEUR") {
+        fonction = "Administrateur de la plateforme HackTime";
+        missions = "superviser l'ensemble de la plateforme, gérer les comptes des collaborateurs et veiller au bon "
+                   "déroulement des compétitions organisées";
+    } else if (e.getRole() == "JURY") {
+        fonction = "Membre du jury";
+        missions = "évaluer en toute impartialité les projets présentés lors des compétitions qui lui sont confiées ; "
+                   "à ce titre, il ne peut pas assurer la gestion d'une compétition";
     } else {
-        html += "<table width=\"100%\" cellpadding=\"8\" style=\"margin-top:8px;\"><tr><td bgcolor=\"#fde5e5\" "
-                "style=\"color:#b02a2a;\">";
-        for (int i = 0; i < alertes.size(); ++i)
-            html += "⚠ " + esc(alertes.at(i).message) + "<br>";
-        html += "</td></tr></table>";
+        fonction = "Organisateur de compétitions";
+        missions = "préparer, coordonner et suivre les compétitions dont il/elle assure la responsabilité, en lien "
+                   "avec les équipes, les participants et les ateliers";
     }
 
-    // ---- compétitions gérées
-    html += "<p style=\"font-size:13pt;font-weight:bold;color:#111b2b;\">3. Compétitions gérées (table GERER)</p>";
+    const QString article = "<p style=\"font-size:11pt;font-weight:bold;color:#111b2b;margin-top:6px;"
+                            "margin-bottom:2px;\">%1</p>";
+    const QString paragraphe = "<p align=\"justify\" style=\"font-size:10pt;line-height:118%;color:#1d2433;"
+                               "margin-top:1px;margin-bottom:2px;\">%1</p>";
+    QString html;
+
+    // ---- en-tête : employeur + référence
+    html += QString("<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\"><tr>"
+                    "<td valign=\"top\"><span style=\"font-size:20pt;font-weight:bold;color:%1;\">Hack</span>"
+                    "<span style=\"font-size:20pt;font-weight:bold;color:#f07c1b;\">Time</span><br>"
+                    "<span style=\"font-size:7.5pt;color:#5a6782;\">GESTION INTELLIGENTE DE HACKATHONS</span></td>"
+                    "<td align=\"right\" valign=\"top\" style=\"font-size:8.5pt;color:#5a6782;\">"
+                    "Référence : <b style=\"color:#111b2b;\">%2</b><br>Édité le %3</td></tr></table>")
+                .arg(MARINE, reference, aujourdhui.toString("dd/MM/yyyy"));
+    html += QString("<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"margin-top:8px;\"><tr>"
+                    "<td bgcolor=\"%1\" height=\"2\" style=\"font-size:1pt;\"></td></tr></table>").arg(MARINE);
+
+    // ---- titre
+    html += QString("<p align=\"center\" style=\"font-size:21pt;font-weight:bold;color:%1;margin-top:14px;"
+                    "margin-bottom:0px;letter-spacing:2px;\">CONTRAT DE TRAVAIL</p>"
+                    "<p align=\"center\" style=\"font-size:10pt;color:#5a6782;margin-top:2px;\">"
+                    "Fonction : %2</p>").arg(MARINE, esc(fonction));
+
+    // ---- parties
+    html += "<p style=\"font-size:10.5pt;font-weight:bold;color:#111b2b;margin-top:10px;\">ENTRE LES SOUSSIGNÉS :</p>";
+    html += QString("<table width=\"100%\" cellspacing=\"0\" cellpadding=\"10\"><tr>"
+                    "<td width=\"50%\" bgcolor=\"#f5f7fb\" valign=\"top\" style=\"font-size:10pt;\">"
+                    "<b>L'employeur</b><br>HackTime — plateforme de gestion de hackathons<br>"
+                    "représenté par <b>%1</b>,<br>ci-après dénommé « <i>l'Employeur</i> »</td>"
+                    "<td width=\"50%\" bgcolor=\"#f5f7fb\" valign=\"top\" style=\"font-size:10pt;\">"
+                    "<b>L'employé(e)</b><br>%2 <b>%3</b> %4<br>adresse e-mail : %5<br>"
+                    "ci-après dénommé(e) « <i>l'Employé(e)</i> »</td></tr></table>")
+                .arg(esc(auteur), esc(e.getPrenom()), esc(e.getNom().toUpper()), QString(), esc(e.getEmail()));
+    html += QString(paragraphe).arg("Il a été convenu et arrêté ce qui suit :");
+
+    // ---- articles
+    html += QString(article).arg("Article 1 — Engagement et fonction");
+    html += QString(paragraphe).arg(
+        QString("L'Employeur engage l'Employé(e), qui l'accepte, en qualité de <b>%1</b> (rôle « %2 » dans "
+                "l'application HackTime).").arg(esc(fonction), esc(e.libelleRole())));
+
+    html += QString(article).arg("Article 2 — Missions");
+    QString texteMissions = QString("L'Employé(e) a pour mission de %1.").arg(missions);
+    if (!gerees.isEmpty()) {
+        QStringList noms;
+        for (int i = 0; i < gerees.size(); ++i)
+            noms << "« " + esc(gerees.at(i).nom) + " »";
+        texteMissions += QString(" À la date du présent contrat, il/elle assure la responsabilité de <b>%1 "
+                                 "compétition(s)</b> : %2 (détail en annexe).").arg(gerees.size()).arg(noms.join(", "));
+    }
+    if (!jury.isEmpty())
+        texteMissions += QString(" Il/elle siège également au jury de <b>%1 compétition(s)</b>.").arg(jury.size());
+    html += QString(paragraphe).arg(texteMissions);
+
+    html += QString(article).arg("Article 3 — Accès au système d'information");
+    html += QString(paragraphe).arg(
+        QString("Pour l'exercice de ses fonctions, l'Employé(e) dispose d'un compte personnel dans l'application "
+                "HackTime, identifié par le login <b>%1</b>, lui donnant accès à %2. Le mot de passe associé est "
+                "strictement personnel et confidentiel : il ne figure pas dans le présent document et ne doit "
+                "jamais être communiqué à un tiers. En cas d'oubli, il est réinitialisé par un code envoyé à "
+                "l'adresse e-mail de l'Employé(e).").arg(esc(e.getLogin()), esc(acces)));
+
+    html += QString(article).arg("Article 4 — Organisation et charge de travail");
+    html += QString(paragraphe).arg(
+        e.peutGerer()
+            ? QString("Afin de garantir la qualité du suivi, l'Employé(e) ne peut pas gérer plus de <b>%1 "
+                      "compétitions actives</b> (planifiées ou en cours) simultanément, ni deux compétitions qui se "
+                      "déroulent aux mêmes dates. À la date du présent contrat, sa charge est de <b>%2 / %1</b> "
+                      "(état : <b>%3</b>).").arg(Employe::MAX_ACTIVES).arg(actives).arg(esc(etat))
+            : QString("En sa qualité de membre du jury, et afin de préserver son impartialité, l'Employé(e) ne peut "
+                      "se voir confier la gestion d'aucune compétition."));
+
+    html += QString(article).arg("Article 5 — Obligations et confidentialité");
+    html += QString(paragraphe).arg(
+        "L'Employé(e) s'engage à exécuter ses missions avec loyauté et diligence, à respecter les règles "
+        "d'utilisation de l'application et à garder confidentielles les informations dont il/elle a connaissance "
+        "dans le cadre de ses fonctions, notamment les données personnelles des participants et des équipes. "
+        "Toute action réalisée dans l'application est enregistrée dans son journal (historique en annexe).");
+
+    html += QString(article).arg("Article 6 — Prise d'effet");
+    html += QString(paragraphe).arg(
+        QString("Le présent contrat prend effet à la date de sa signature par les deux parties. Toute modification "
+                "de la fonction ou des missions de l'Employé(e) fera l'objet d'un avenant."));
+
+    // ---- signatures
+    html += QString("<p style=\"font-size:10pt;margin-top:10px;\">Fait en deux exemplaires originaux, le %1.</p>")
+                .arg(esc(dateLongue));
+    html += QString("<table width=\"100%\" cellspacing=\"10\" cellpadding=\"9\" style=\"margin-top:2px;\"><tr>"
+                    "<td width=\"50%\" valign=\"top\" style=\"border:1px solid #c9d1e0;font-size:10pt;\">"
+                    "<b>L'Employeur</b><br><span style=\"color:#5a6782;\">HackTime, représenté par %1</span><br>"
+                    "<i style=\"color:#8a94a8;\">« Lu et approuvé »</i><br><br>Signature :</td>"
+                    "<td width=\"50%\" valign=\"top\" style=\"border:1px solid #c9d1e0;font-size:10pt;\">"
+                    "<b>L'Employé(e)</b><br><span style=\"color:#5a6782;\">%2</span><br>"
+                    "<i style=\"color:#8a94a8;\">« Lu et approuvé »</i><br><br>Signature :</td>"
+                    "</tr></table>").arg(esc(auteur), esc(e.nomComplet()));
+
+    // ---- annexe : compétitions confiées et historique (nouvelle page)
+    html += "<p style=\"page-break-before:always;font-size:15pt;font-weight:bold;color:#111b2b;\">"
+            "Annexe — Compétitions confiées et historique</p>";
+    html += QString("<p style=\"font-size:9.5pt;color:#5a6782;\">Annexe au contrat %1 de %2.</p>")
+                .arg(reference, esc(e.nomComplet()));
+
+    html += "<p style=\"font-size:11.5pt;font-weight:bold;color:#111b2b;\">A. Compétitions gérées</p>";
     if (gerees.isEmpty()) {
-        html += "<p style=\"font-size:9.5pt;color:#8a94a8;\">Aucune compétition gérée.</p>";
+        html += "<p style=\"font-size:10pt;color:#8a94a8;\">Aucune compétition confiée à ce jour.</p>";
     } else {
         html += "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"6\">";
         html += enTeteTableau(QStringList() << "Compétition" << "Thème" << "Dates" << "Statut" << "Mode"
-                                            << "Équipes" << "Ateliers" << "Co-resp.",
-                              QList<int>() << 16 << 13 << 18 << 11 << 11 << 9 << 9 << 13);
+                                            << "Équipes" << "Ateliers",
+                              QList<int>() << 20 << 16 << 21 << 11 << 11 << 10 << 11);
         for (int i = 0; i < gerees.size(); ++i) {
             const CompetitionGeree &c = gerees.at(i);
-            QStringList autres;
-            for (int r = 0; r < c.responsables.size(); ++r) {
-                if (c.responsables.at(r) != e.getId())
-                    autres << nomsEmployes.value(c.responsables.at(r));
-            }
             const QString fond = (i % 2 == 0) ? "#ffffff" : "#f6f8fc";
-            const QString couleurStatut = c.statut == "EN_COURS" ? "#1c9552" : (c.statut == "PLANIFIEE" ? BLEU : "#5d6880");
-            html += QString("<tr><td bgcolor=\"%1\" style=\"font-size:8.5pt;\"><b>%2</b></td>"
-                            "<td bgcolor=\"%1\" style=\"font-size:8.5pt;\">%3</td>"
-                            "<td bgcolor=\"%1\" style=\"font-size:8.5pt;\">%4</td>"
-                            "<td nowrap bgcolor=\"%1\" style=\"font-size:8.5pt;color:%5;font-weight:bold;\">%6</td>"
-                            "<td nowrap bgcolor=\"%1\" style=\"font-size:8.5pt;\">%7</td>"
-                            "<td bgcolor=\"%1\" align=\"center\" style=\"font-size:8.5pt;\">%8</td>"
-                            "<td bgcolor=\"%1\" align=\"center\" style=\"font-size:8.5pt;\">%9</td>"
-                            "<td bgcolor=\"%1\" style=\"font-size:8.5pt;\">%10</td></tr>")
-                        .arg(fond, esc(c.nom), esc(c.theme), esc(c.periode()), couleurStatut, esc(c.libelleStatut()),
+            html += QString("<tr><td bgcolor=\"%1\" style=\"font-size:9pt;\"><b>%2</b></td>"
+                            "<td bgcolor=\"%1\" style=\"font-size:9pt;\">%3</td>"
+                            "<td bgcolor=\"%1\" style=\"font-size:9pt;\">%4</td>"
+                            "<td nowrap bgcolor=\"%1\" style=\"font-size:9pt;\">%5</td>"
+                            "<td nowrap bgcolor=\"%1\" style=\"font-size:9pt;\">%6</td>"
+                            "<td bgcolor=\"%1\" align=\"center\" style=\"font-size:9pt;\">%7</td>"
+                            "<td bgcolor=\"%1\" align=\"center\" style=\"font-size:9pt;\">%8</td></tr>")
+                        .arg(fond, esc(c.nom), esc(c.theme), esc(c.periode()), esc(c.libelleStatut()),
                              esc(c.libelleMode()))
-                        .arg(equipes.value(c.id)).arg(ateliers.value(c.id))
-                        .arg(autres.isEmpty() ? QString("—") : esc(autres.join(", ")));
+                        .arg(equipes.value(c.id)).arg(ateliers.value(c.id));
         }
         html += "</table>";
     }
 
-    // ---- compétitions jugées (rôle Jury)
-    html += "<p style=\"font-size:13pt;font-weight:bold;color:#111b2b;\">4. Compétitions jugées (jury)</p>";
-    if (jury.isEmpty()) {
-        html += QString("<p style=\"font-size:9.5pt;color:#8a94a8;\">%1</p>")
-                    .arg(e.getRole() == "JURY" ? "Aucune compétition ne lui est encore confiée comme jury."
-                                               : "Non concerné : cet employé n'est pas membre du jury.");
-    } else {
-        html += "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"6\">";
-        html += enTeteTableau(QStringList() << "Compétition" << "Thème" << "Dates" << "Statut" << "Mode",
-                              QList<int>() << 26 << 22 << 24 << 14 << 14);
+    if (!jury.isEmpty()) {
+        html += "<p style=\"font-size:11.5pt;font-weight:bold;color:#111b2b;\">B. Compétitions jugées (jury)</p>"
+                "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"6\">";
+        html += enTeteTableau(QStringList() << "Compétition" << "Thème" << "Dates" << "Statut",
+                              QList<int>() << 30 << 25 << 28 << 17);
         for (int i = 0; i < jury.size(); ++i) {
             const CompetitionGeree &c = jury.at(i);
             const QString fond = (i % 2 == 0) ? "#ffffff" : "#f6f8fc";
-            html += QString("<tr><td bgcolor=\"%1\" style=\"font-size:8.5pt;\"><b>%2</b></td>"
-                            "<td bgcolor=\"%1\" style=\"font-size:8.5pt;\">%3</td>"
-                            "<td bgcolor=\"%1\" style=\"font-size:8.5pt;\">%4</td>"
-                            "<td bgcolor=\"%1\" style=\"font-size:8.5pt;\">%5</td>"
-                            "<td bgcolor=\"%1\" style=\"font-size:8.5pt;\">%6</td></tr>")
-                        .arg(fond, esc(c.nom), esc(c.theme), esc(c.periode()), esc(c.libelleStatut()),
-                             esc(c.libelleMode()));
+            html += QString("<tr><td bgcolor=\"%1\" style=\"font-size:9pt;\"><b>%2</b></td>"
+                            "<td bgcolor=\"%1\" style=\"font-size:9pt;\">%3</td>"
+                            "<td bgcolor=\"%1\" style=\"font-size:9pt;\">%4</td>"
+                            "<td bgcolor=\"%1\" style=\"font-size:9pt;\">%5</td></tr>")
+                        .arg(fond, esc(c.nom), esc(c.theme), esc(c.periode()), esc(c.libelleStatut()));
         }
         html += "</table>";
     }
 
-    // ---- historique
-    html += "<p style=\"font-size:13pt;font-weight:bold;color:#111b2b;\">5. Historique récent</p>";
+    html += QString("<p style=\"font-size:11.5pt;font-weight:bold;color:#111b2b;\">%1. Historique récent</p>")
+                .arg(jury.isEmpty() ? "B" : "C");
     if (historique.isEmpty()) {
-        html += "<p style=\"font-size:9.5pt;color:#8a94a8;\">Aucune action enregistrée pour cet employé.</p>";
+        html += "<p style=\"font-size:10pt;color:#8a94a8;\">Aucune action enregistrée.</p>";
     } else {
         html += "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"6\">";
         html += enTeteTableau(QStringList() << "Date" << "Action" << "Détail" << "Par",
-                              QList<int>() << 16 << 13 << 55 << 16);
+                              QList<int>() << 17 << 14 << 53 << 16);
         for (int i = 0; i < historique.size(); ++i) {
             const Notification &n = historique.at(i);
             const QString fond = (i % 2 == 0) ? "#ffffff" : "#f6f8fc";
-            html += QString("<tr><td bgcolor=\"%1\" style=\"font-size:8.5pt;\">%2</td>"
-                            "<td bgcolor=\"%1\" style=\"font-size:8.5pt;font-weight:bold;\">%3</td>"
-                            "<td bgcolor=\"%1\" style=\"font-size:8.5pt;\">%4</td>"
-                            "<td bgcolor=\"%1\" style=\"font-size:8.5pt;color:#5a6782;\">%5</td></tr>")
-                        .arg(fond, n.getDate().toString("dd/MM/yyyy HH:mm"), esc(n.getAction().toLower().replace('_', ' ')),
-                             esc(n.getMessage()), esc(n.getAuteur()));
+            html += QString("<tr><td bgcolor=\"%1\" style=\"font-size:9pt;\">%2</td>"
+                            "<td bgcolor=\"%1\" style=\"font-size:9pt;\">%3</td>"
+                            "<td bgcolor=\"%1\" style=\"font-size:9pt;\">%4</td>"
+                            "<td bgcolor=\"%1\" style=\"font-size:9pt;color:#5a6782;\">%5</td></tr>")
+                        .arg(fond, n.getDate().toString("dd/MM/yyyy HH:mm"),
+                             esc(n.getAction().toLower().replace('_', ' ')), esc(n.getMessage()), esc(n.getAuteur()));
         }
         html += "</table>";
     }
-
-    html += QString("<p style=\"font-size:7.5pt;color:#8a94a8;\">Document confidentiel — il contient uniquement les "
-                    "données de %1. Le mot de passe n'est jamais imprimé. Généré par HackTime (module Gestion des "
-                    "employés).</p>").arg(esc(e.nomComplet()));
+    html += QString("<p style=\"font-size:8pt;color:#8a94a8;margin-top:16px;\">Document confidentiel — il contient "
+                    "uniquement les données de %1. Généré par HackTime (module Gestion des employés).</p>")
+                .arg(esc(e.nomComplet()));
 
     QPrinter imprimante(QPrinter::HighResolution);
     imprimante.setOutputFormat(QPrinter::PdfFormat);
@@ -342,10 +334,10 @@ bool RapportEmploye::exporterFichePdf(const Employe &e, const QString &chemin)
     imprimante.setPageOrientation(QPageLayout::Portrait);
     // QTextDocument ajoute déjà sa propre marge (environ 2 cm) autour de chaque page
     imprimante.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout::Millimeter);
-    imprimante.setDocName("HackTime - Fiche de " + e.nomComplet());
+    imprimante.setDocName("HackTime - Contrat de travail de " + e.nomComplet());
 
     QTextDocument document;
-    document.setDefaultFont(QFont("Segoe UI", 9));
+    document.setDefaultFont(QFont("Cambria", 10));   // police à empattements, style document officiel
     document.setHtml(html);
     document.print(&imprimante);   // numéro de page ajouté en bas de chaque page
     return QFile::exists(chemin);

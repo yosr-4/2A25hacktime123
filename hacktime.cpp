@@ -12,6 +12,8 @@
 #include <QFontMetrics>
 #include <QTableView>
 #include <QWidgetAction>
+#include <QSettings>
+#include <QSystemTrayIcon>
 #include "arduino.h"
 #include "participantui.h"
 
@@ -2244,11 +2246,21 @@ void HackTime::initEmploye()
     // « Mot de passe oublié ? » de la page de connexion : code envoyé par e-mail (SMTP)
     connect(ui->BForgotCompet, &QPushButton::clicked, this, &HackTime::motDePasseOublieEmp);
 
+    // Notifications Windows : icône HackTime dans la zone de notification
+    preparerNotificationsWindowsEmp();
+
     // Notifications : les nouvelles entrées de la table NOTIFICATION sont vérifiées toutes les 15 s
     m_dernierIdNotifEmp = Notification::dernierId();
     m_timerNotifEmp = new QTimer(this);
     connect(m_timerNotifEmp, &QTimer::timeout, this, &HackTime::verifierNotificationsEmp);
+    connect(m_timerNotifEmp, &QTimer::timeout, this, &HackTime::verifierRappelsEmp);   // compétitions proches
     m_timerNotifEmp->start(15000);
+
+    // Juste après la connexion (on quitte la page de connexion) : rappels des compétitions proches
+    connect(ui->stackedHackTime, &QStackedWidget::currentChanged, this, [this]() {
+        if (ui->stackedHackTime->currentWidget() != ui->pageLogin)
+            QTimer::singleShot(1500, this, &HackTime::verifierRappelsEmp);
+    });
 
     // À l'ouverture de la page Employés : compte connecté affiché et données rechargées
     connect(ui->stackedHackTime, &QStackedWidget::currentChanged, this, [this]() {
@@ -2277,6 +2289,16 @@ void HackTime::preparerBarreHauteEmp()
     QMenu *menu = new QMenu(this);
     QAction *historique = menu->addAction("📋  Historique des notifications");
     connect(historique, &QAction::triggered, this, &HackTime::afficherHistoriqueEmp);
+    // notifications Windows : réglage mémorisé d'un lancement à l'autre
+    m_notifsWindowsEmp = QSettings("HackTime", "Employes").value("notificationsWindows", true).toBool();
+    QAction *notifsWindows = menu->addAction("🖥️  Notifications Windows");
+    notifsWindows->setCheckable(true);
+    notifsWindows->setChecked(m_notifsWindowsEmp);
+    connect(notifsWindows, &QAction::toggled, this, [this](bool active) {
+        m_notifsWindowsEmp = active;
+        QSettings("HackTime", "Employes").setValue("notificationsWindows", active);
+        messageEmp(active ? "Notifications Windows activées." : "Notifications Windows désactivées.");
+    });
     menu->addSeparator();
     QAction *demo = menu->addAction("Ajouter des employés de démonstration");
     connect(demo, &QAction::triggered, this, &HackTime::ajouterEmployesDemo);
@@ -2323,9 +2345,9 @@ void HackTime::preparerOngletListeEmp()
     enTete->setSectionsClickable(true);
     enTete->setSortIndicatorShown(true);
 
-    // PDF : fiche personnelle de l'employé sélectionné (pas toute la liste)
-    ui->boutonPdf->setText("Fiche PDF");
-    ui->boutonPdf->setToolTip("Fiche PDF de l'employé sélectionné : uniquement ses données");
+    // PDF : contrat de travail de l'employé sélectionné (pas toute la liste)
+    ui->boutonPdf->setText("Contrat PDF");
+    ui->boutonPdf->setToolTip("Contrat de travail PDF de l'employé sélectionné : uniquement ses données");
 
     // Signaux
     connect(ui->boutonPdf, &QPushButton::clicked, this, &HackTime::exporterPdfEmp);
@@ -2546,11 +2568,13 @@ void HackTime::rafraichirIndicateursEmp()
 
     // Cloche : alertes de charge + notifications non lues
     const int nonLues = Notification::nombreNonLues();
-    const int total = nombre + nonLues;
+    const int proches = competitionsProchesEmp().size();   // compétitions dans 0 à 2 jours
+    const int total = nombre + nonLues + proches;
     ui->cloche->setText(total > 0 ? QString("🔔 %1").arg(total) : QString("🔔"));
     ui->cloche->setStyleSheet(nombre > 0 ? "QToolButton{color:#d33a3a;}"
-                                         : (nonLues > 0 ? "QToolButton{color:#1a5ae8;}" : ""));
-    ui->cloche->setToolTip(QString("%1 alerte(s), %2 notification(s) non lue(s)").arg(nombre).arg(nonLues));
+                                         : (nonLues + proches > 0 ? "QToolButton{color:#1a5ae8;}" : ""));
+    ui->cloche->setToolTip(QString("%1 alerte(s), %2 notification(s) non lue(s), %3 compétition(s) à venir")
+                               .arg(nombre).arg(nonLues).arg(proches));
 
     // Le menu de la cloche contient un panneau dessiné (alertes + notifications)
     m_menuAlertesEmp->clear();
@@ -2926,6 +2950,7 @@ void HackTime::signalerNouvellesAlertesEmp(const QList<int> &avant)
     for (int i = 0; i < liste.size(); ++i) {
         if (!avant.contains(liste.at(i).idEmploye)) {
             messageEmp("Alerte : " + liste.at(i).message, true);
+            notificationWindowsEmp("⚠️  HackTime — alerte de charge", liste.at(i).message, true);
             return;
         }
     }
@@ -3170,25 +3195,32 @@ QString HackTime::descriptionFiltresEmp() const
     return filtres.isEmpty() ? "aucun (tous les employés), " + tri : filtres.join(", ") + ", " + tri;
 }
 
-// Export PDF : fiche de l'employé sélectionné, avec uniquement ses données (voir rapportemploye.cpp)
+// Export PDF : contrat de travail de l'employé sélectionné, avec uniquement ses données (voir rapportemploye.cpp)
 void HackTime::exporterPdfEmp()
 {
     const Employe *e = employeParId(m_selectionEmp);
     if (!e) {
-        messageEmp("Sélectionnez un employé dans la liste pour éditer sa fiche PDF.", true);
+        messageEmp("Sélectionnez un employé dans la liste pour éditer son contrat PDF.", true);
         return;
     }
-    const QString nomFichier = "fiche-" + Employe::sansAccents(e->nomComplet()).replace(' ', '-') + ".pdf";
-    QString chemin = QFileDialog::getSaveFileName(this, "Fiche PDF de " + e->nomComplet(), nomFichier,
+    const QString nomFichier = "contrat-" + Employe::sansAccents(e->nomComplet()).replace(' ', '-') + ".pdf";
+    QString chemin = QFileDialog::getSaveFileName(this, "Contrat de travail de " + e->nomComplet(), nomFichier,
                                                   "Document PDF (*.pdf)");
     if (chemin.isEmpty())
         return;
     if (!chemin.endsWith(".pdf", Qt::CaseInsensitive))
         chemin += ".pdf";
 
-    RapportEmploye rapport(QList<Employe>() << *e, m_employes, m_competitionsEmp, auteurEmp(), QString());
+    // l'employeur est représenté par le compte connecté : « Prénom Nom (login) »
+    QString representant = auteurEmp();
+    for (int i = 0; i < m_employes.size(); ++i) {
+        if (m_employes.at(i).getLogin().compare(representant, Qt::CaseInsensitive) == 0)
+            representant = m_employes.at(i).nomComplet() + " (" + m_employes.at(i).getLogin() + ")";
+    }
+
+    RapportEmploye rapport(QList<Employe>() << *e, m_employes, m_competitionsEmp, representant, QString());
     if (rapport.exporterFichePdf(*e, chemin))
-        messageEmp("Fiche PDF de " + e->nomComplet() + " exportée : " + chemin);
+        messageEmp("Contrat de travail de " + e->nomComplet() + " exporté : " + chemin);
     else
         messageEmp("L'export PDF a échoué. Vérifiez que le dossier est accessible.", true);
 }
@@ -3308,6 +3340,16 @@ void HackTime::ajouterEmployesDemo()
 // ======================================================================
 //  Notifications (table NOTIFICATION) et mot de passe oublié
 // ======================================================================
+
+// « aujourd'hui », « demain », « dans 2 jours »
+static QString texteJoursEmp(int jours)
+{
+    if (jours == 0)
+        return "aujourd'hui";
+    if (jours == 1)
+        return "demain";
+    return QString("dans %1 jours").arg(jours);
+}
 
 // Couleurs d'une notification selon son action (fond de la pastille, couleur de l'icône)
 static void couleursActionEmp(const QString &action, QString *fond, QString *encre)
@@ -3523,6 +3565,33 @@ QWidget *HackTime::panneauNotificationsEmp(const QList<Alerte> &alertes, int non
         }
     }
 
+    // ---- compétitions qui commencent aujourd'hui, demain ou dans 2 jours (ouvrent l'onglet Affectation)
+    const QList<RappelCompetitionEmp> proches = competitionsProchesEmp();
+    if (!proches.isEmpty()) {
+        QLabel *sectionProches = new QLabel(QString("COMPÉTITIONS À VENIR  ·  %1").arg(proches.size()));
+        sectionProches->setObjectName("sectionNotif");
+        sectionProches->setContentsMargins(4, 8, 0, 2);
+        liste->addWidget(sectionProches);
+        for (int i = 0; i < proches.size(); ++i) {
+            const CompetitionGeree &c = proches.at(i).competition;
+            const QString quand = texteJoursEmp(proches.at(i).jours);
+            const QString role = proches.at(i).role == "responsable" ? "vous en êtes responsable"
+                               : proches.at(i).role == "jury"       ? "vous êtes jury"
+                                                                    : c.libelleMode();
+            QFrame *ligne = ligneNotificationEmp("📅", proches.at(i).jours == 0 ? "#fff0dc" : "#e2ebff",
+                                                 proches.at(i).jours == 0 ? "#a85f00" : "#1a5ae8",
+                                                 quand.left(1).toUpper() + quand.mid(1),
+                                                 QString("« %1 » commence %2").arg(c.nom, quand),
+                                                 c.dateDebut.toString("dd/MM/yyyy") + "  ·  " + role,
+                                                 proches.at(i).jours <= 1, false);
+            new ClicEmp(ligne, [this]() {
+                m_menuAlertesEmp->close();
+                ui->onglets->setCurrentIndex(3);
+            });
+            liste->addWidget(ligne);
+        }
+    }
+
     // ---- 8 dernières modifications
     QLabel *section = new QLabel("ACTIVITÉ RÉCENTE");
     section->setObjectName("sectionNotif");
@@ -3578,23 +3647,199 @@ QString HackTime::auteurEmp() const
 void HackTime::notifierEmp(const QString &action, const QString &message)
 {
     Notification n(action, message, auteurEmp());
-    if (n.ajouter())
+    if (n.ajouter()) {
         m_dernierIdNotifEmp = Notification::dernierId();   // déjà affichée : pas de doublon
+        notificationWindowsEmp(n.icone() + "  HackTime — Gestion des employés", message);
+    }
     rafraichirIndicateursEmp();
 }
 
 // Toutes les 15 s : une notification enregistrée ailleurs (autre poste, mot de passe
-// réinitialisé...) met la cloche à jour et s'affiche en bas de la page.
+// réinitialisé...) met la cloche à jour, s'affiche en bas de la page et dans Windows.
 void HackTime::verifierNotificationsEmp()
 {
     const int dernier = Notification::dernierId();
     if (dernier <= m_dernierIdNotifEmp)
         return;
+    const int ancien = m_dernierIdNotifEmp;
     m_dernierIdNotifEmp = dernier;
     rafraichirIndicateursEmp();
-    const QList<Notification> nouvelles = Notification::dernieres(1);
-    if (!nouvelles.isEmpty() && ui->stackedHackTime->currentWidget() == ui->pageEmployes)
+
+    QList<Notification> nouvelles;
+    const QList<Notification> dernieres = Notification::dernieres(10);
+    for (int i = 0; i < dernieres.size(); ++i) {
+        if (dernieres.at(i).getId() > ancien)
+            nouvelles << dernieres.at(i);
+    }
+    if (nouvelles.isEmpty())
+        return;
+    if (ui->stackedHackTime->currentWidget() == ui->pageEmployes)
         messageEmp("🔔  " + nouvelles.first().getMessage());
+    if (ui->stackedHackTime->currentWidget() == ui->pageLogin)
+        return;   // pas de notification Windows avant la connexion
+    if (nouvelles.size() == 1)
+        notificationWindowsEmp(nouvelles.first().icone() + "  HackTime — nouvelle notification",
+                               nouvelles.first().getMessage() + "\npar " + nouvelles.first().getAuteur());
+    else
+        notificationWindowsEmp(QString("🔔  HackTime — %1 nouvelles notifications").arg(nouvelles.size()),
+                               nouvelles.first().getMessage() + "\n… et " + QString::number(nouvelles.size() - 1)
+                                   + " autre(s). Cliquez pour ouvrir HackTime.");
+}
+
+// ---------------------------------------------------------------- Notifications Windows
+
+// Icône HackTime dans la zone de notification de Windows (à côté de l'horloge)
+void HackTime::preparerNotificationsWindowsEmp()
+{
+    if (!QSystemTrayIcon::isSystemTrayAvailable())
+        return;
+    m_trayEmp = new QSystemTrayIcon(QIcon(":/images/icon.png"), this);
+    m_trayEmp->setToolTip("HackTime — Gestion des employés");
+
+    QMenu *menuTray = new QMenu(this);
+    QAction *afficher = menuTray->addAction("Afficher HackTime");
+    connect(afficher, &QAction::triggered, this, &HackTime::afficherFenetreEmp);
+    QAction *historique = menuTray->addAction("Historique des notifications");
+    connect(historique, &QAction::triggered, this, [this]() {
+        afficherFenetreEmp();
+        afficherHistoriqueEmp();
+    });
+    m_trayEmp->setContextMenu(menuTray);
+
+    // clic sur la notification Windows ou sur l'icône : HackTime revient au premier plan
+    connect(m_trayEmp, &QSystemTrayIcon::messageClicked, this, &HackTime::afficherFenetreEmp);
+    connect(m_trayEmp, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason raison) {
+        if (raison == QSystemTrayIcon::Trigger || raison == QSystemTrayIcon::DoubleClick)
+            afficherFenetreEmp();
+    });
+    m_trayEmp->show();
+}
+
+// Notification Windows (bannière en bas à droite + centre de notifications)
+void HackTime::notificationWindowsEmp(const QString &titre, const QString &message, bool alerte)
+{
+    if (!m_trayEmp || !m_notifsWindowsEmp)
+        return;
+    m_trayEmp->showMessage(titre, message, alerte ? QSystemTrayIcon::Warning : QSystemTrayIcon::Information, 6000);
+}
+
+// ---------------------------------------------------------------- Rappels de compétitions proches
+
+// Compétitions (planifiées ou en cours) qui commencent aujourd'hui, demain ou dans 2 jours
+// et qui concernent le compte connecté : celles qu'il gère (GERER) ou juge (ID_JURY) ;
+// toutes pour un compte administrateur (accès TOUT).
+QList<RappelCompetitionEmp> HackTime::competitionsProchesEmp() const
+{
+    QList<RappelCompetitionEmp> proches;
+    const QString login = auteurEmp();
+    int idConnecte = 0;
+    for (int i = 0; i < m_employes.size(); ++i) {
+        if (m_employes.at(i).getLogin().compare(login, Qt::CaseInsensitive) == 0)
+            idConnecte = m_employes.at(i).getId();
+    }
+    if (idConnecte == 0)
+        return proches;
+    const bool administrateur = Employe::acces(idConnecte) == "TOUT";
+
+    QList<int> jugees;
+    const QList<CompetitionGeree> jury = CompetitionGeree::jugeesPar(idConnecte);
+    for (int i = 0; i < jury.size(); ++i)
+        jugees << jury.at(i).id;
+
+    const QDate aujourdhui = QDate::currentDate();
+    const QList<CompetitionGeree> competitions = CompetitionGeree::toutes();
+    for (int i = 0; i < competitions.size(); ++i) {
+        const CompetitionGeree &c = competitions.at(i);
+        const qint64 jours = aujourdhui.daysTo(c.dateDebut);
+        if (c.statut == "TERMINEE" || jours < 0 || jours > 2)
+            continue;
+        QString role;
+        if (c.responsables.contains(idConnecte))
+            role = "responsable";
+        else if (jugees.contains(c.id))
+            role = "jury";
+        else if (administrateur)
+            role = "administration";
+        else
+            continue;
+        RappelCompetitionEmp rappel;
+        rappel.competition = c;
+        rappel.jours = int(jours);
+        rappel.role = role;
+        proches << rappel;
+    }
+    std::sort(proches.begin(), proches.end(), [](const RappelCompetitionEmp &a, const RappelCompetitionEmp &b) {
+        return a.jours < b.jours;
+    });
+    return proches;
+}
+
+// Notification Windows pour chaque compétition proche, une seule fois par jour
+// (les rappels déjà affichés sont mémorisés dans QSettings : login|compétition|date)
+void HackTime::verifierRappelsEmp()
+{
+    if (ui->stackedHackTime->currentWidget() == ui->pageLogin)
+        return;   // rappels seulement une fois connecté
+    QSettings reglages("HackTime", "Employes");
+    const QString aujourdhui = QDate::currentDate().toString("yyyy-MM-dd");
+    QStringList dejaVus;
+    const QStringList memorises = reglages.value("rappels").toStringList();
+    for (int i = 0; i < memorises.size(); ++i) {
+        if (memorises.at(i).endsWith("|" + aujourdhui))   // on oublie les rappels des jours passés
+            dejaVus << memorises.at(i);
+    }
+
+    const QList<RappelCompetitionEmp> proches = competitionsProchesEmp();
+    QList<RappelCompetitionEmp> nouveaux;
+    for (int i = 0; i < proches.size(); ++i) {
+        const QString cle = auteurEmp().toLower() + "|" + QString::number(proches.at(i).competition.id) + "|" + aujourdhui;
+        if (dejaVus.contains(cle))
+            continue;
+        dejaVus << cle;
+        nouveaux << proches.at(i);
+    }
+    reglages.setValue("rappels", dejaVus);
+    if (nouveaux.isEmpty())
+        return;
+
+    // Windows ne garde que la dernière bulle envoyée au même moment : plusieurs rappels
+    // sont donc regroupés dans une seule notification.
+    if (nouveaux.size() == 1) {
+        const RappelCompetitionEmp &r = nouveaux.first();
+        const QString role = r.role == "responsable" ? "Vous en êtes responsable"
+                           : r.role == "jury"       ? "Vous faites partie du jury"
+                                                    : "Compétition de la plateforme";
+        notificationWindowsEmp(QString("📅  HackTime — compétition %1").arg(texteJoursEmp(r.jours)),
+                               QString("« %1 » commence %2 (%3).\n%4 · %5")
+                                   .arg(r.competition.nom, texteJoursEmp(r.jours),
+                                        r.competition.dateDebut.toString("dd/MM/yyyy"), role, r.competition.libelleMode()),
+                               r.jours == 0);
+    } else {
+        QStringList lignes;
+        bool aujourdhuiInclus = false;
+        for (int i = 0; i < nouveaux.size(); ++i) {
+            lignes << QString("• « %1 » %2 (%3)").arg(nouveaux.at(i).competition.nom, texteJoursEmp(nouveaux.at(i).jours),
+                                                       nouveaux.at(i).competition.dateDebut.toString("dd/MM"));
+            aujourdhuiInclus = aujourdhuiInclus || nouveaux.at(i).jours == 0;
+        }
+        notificationWindowsEmp(QString("📅  HackTime — %1 compétitions à venir").arg(nouveaux.size()),
+                               lignes.join("\n"), aujourdhuiInclus);
+    }
+    if (ui->stackedHackTime->currentWidget() == ui->pageEmployes)
+        rafraichirIndicateursEmp();   // seulement s'il y a du nouveau : un panneau ouvert n'est pas refermé
+}
+
+void HackTime::afficherFenetreEmp()
+{
+    if (isMinimized())
+        showNormal();
+    show();
+    raise();
+    activateWindow();
+    // si le compte est connecté, on ouvre la page Employés (la page de connexion reste sinon)
+    if (ui->stackedHackTime->currentWidget() != ui->pageLogin
+        && ui->stackedHackTime->currentWidget() != ui->pageEmployes && accesAutorise("EMPLOYES"))
+        allerEmployes();
 }
 
 // Historique complet (QTableView + QSqlQueryModel) ; tout passe à « lu »
