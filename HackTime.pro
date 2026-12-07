@@ -25,6 +25,10 @@ msvc: QMAKE_CXXFLAGS += /utf-8
 
 SOURCES += \
     arduino.cpp \
+    assistantia.cpp \
+    atelierassistant.cpp \
+    atelierdata.cpp \
+    atelierui.cpp \
     competition.cpp \
     connection.cpp \
     employe.cpp \
@@ -36,6 +40,8 @@ SOURCES += \
     participant.cpp \
     participantalerte.cpp \
     participantui.cpp \
+    pointage.cpp \
+    porteaccueil.cpp \
     rapportemploye.cpp \
     smtp.cpp \
     statsemploye.cpp \
@@ -43,6 +49,10 @@ SOURCES += \
 
 HEADERS += \
     arduino.h \
+    assistantia.h \
+    atelierassistant.h \
+    atelierdata.h \
+    atelierui.h \
     competition.h \
     connection.h \
     employe.h \
@@ -53,6 +63,8 @@ HEADERS += \
     participant.h \
     participantalerte.h \
     participantui.h \
+    pointage.h \
+    porteaccueil.h \
     rapportemploye.h \
     smtp.h \
     statsemploye.h \

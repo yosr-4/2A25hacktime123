@@ -10,8 +10,8 @@
 #include <QString>
 
 // Module Employés : exports de la liste affichée
-//  - PDF  : fiche d'un employé (compte, charge, compétitions gérées et jugées,
-//           historique) : uniquement ses données ;
+//  - PDF  : contrat de travail d'un employé (parties, articles, signatures,
+//           annexe : compétitions et historique) : uniquement ses données ;
 //  - Excel : classeur .xlsx à 3 feuilles (Employés, Statistiques, Compétitions).
 class RapportEmploye
 {

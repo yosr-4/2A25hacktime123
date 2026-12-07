@@ -1,0 +1,30 @@
+SCENARIO ARDUINO - SONNERIE DES COMPETITIONS (OUTPUT : Qt -> Arduino, buzzer seul)
+==================================================================================
+Materiel : 1 carte Arduino + 1 BUZZER. Rien d'autre.
+Montage  : buzzer patte + -> D8 ; patte - -> GND.
+
+Principe
+  - Le planning vient d'Oracle (module Competitions de Yousser) : tables COMPETITION et PLANNING.
+    Date du jour N = DATE_DEBUT + (N-1) ; HEURE_DEBUT / HEURE_FIN au format "HH:MM".
+  - Un chronometre Qt (QTimer 1 s) compare l'heure au planning.
+      Debut d'un creneau -> Qt envoie "D\n" -> 1 bip LONG et AIGU (1500 Hz, 1 s)
+      Fin d'un creneau   -> Qt envoie "F\n" -> 2 bips COURTS et GRAVES (500 Hz, 2 x 0,3 s)
+  - L'Arduino n'envoie rien a Qt (output uniquement).
+  - Le chronometre est visible dans l'interface : carte "Sonnerie des competitions" (page Participants)
+    + fenetre "Chronometre et planning" : compte a rebours avant le debut / la fin, barre de progression,
+    liste des creneaux, dernier son joue.
+
+Test sans attendre
+  - Bouton "Test : debut dans 5 s, fin dans 10 s" : faux creneau (aucune modification de la base).
+    A 5 s le buzzer fait le son de DEBUT, a 10 s le son de FIN.
+  - Boutons "Son debut" / "Son fin" pour entendre chaque son.
+
+Fichiers
+  sonneriecompetitions.h/.cpp  : classe SonnerieCompetitions (lecture planning, chronometre, envoi D/F)
+                                 + FenetreSonnerie (interface)
+  participantalerte.*          : liaison serie (AlerteSonore::envoyer)
+  arduino/sonnerie_competitions/sonnerie_competitions.ino : programme a televerser
+  Un seul programme Arduino : sonnerie_competitions.ino (l ancien alerte_sonore a ete supprime).
+
+Remarque : un seul programme tourne sur la carte et un seul logiciel ouvre le port COM.
+Fermer le moniteur serie de l'IDE Arduino avant de lancer l'application.

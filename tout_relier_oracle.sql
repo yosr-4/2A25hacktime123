@@ -178,6 +178,57 @@ BEGIN
         EXECUTE IMMEDIATE 'ALTER TRIGGER ' || t.object_name || ' COMPILE';
     END LOOP;
     DBMS_OUTPUT.PUT_LINE('7. Triggers recompiles.');
+
+    -- ------------------------------------------------------------------
+    -- 8. Gestion des equipes : chef d'equipe, ville et position (equipes.cpp)
+    -- ------------------------------------------------------------------
+    FOR col IN (SELECT 'ID_CHEF' nom, 'NUMBER' typ FROM DUAL
+                UNION ALL SELECT 'VILLE', 'VARCHAR2(60)' FROM DUAL
+                UNION ALL SELECT 'LATITUDE', 'NUMBER(9,6)' FROM DUAL
+                UNION ALL SELECT 'LONGITUDE', 'NUMBER(9,6)' FROM DUAL) LOOP
+        SELECT COUNT(*) INTO n FROM user_tab_columns WHERE table_name = 'EQUIPE' AND column_name = col.nom;
+        IF n = 0 THEN
+            EXECUTE IMMEDIATE 'ALTER TABLE EQUIPE ADD (' || col.nom || ' ' || col.typ || ')';
+            DBMS_OUTPUT.PUT_LINE('8. Colonne EQUIPE.' || col.nom || ' ajoutee.');
+        END IF;
+    END LOOP;
+    SELECT COUNT(*) INTO n FROM user_constraints WHERE constraint_name = 'FK_EQUIPE_CHEF';
+    IF n = 0 THEN
+        EXECUTE IMMEDIATE 'ALTER TABLE EQUIPE ADD CONSTRAINT FK_EQUIPE_CHEF FOREIGN KEY (ID_CHEF) '
+                       || 'REFERENCES PARTICIPANT (ID_PARTICIPANT) ON DELETE SET NULL';
+        DBMS_OUTPUT.PUT_LINE('8. Cle FK_EQUIPE_CHEF ajoutee.');
+    END IF;
+    DBMS_OUTPUT.PUT_LINE('8. Colonnes de EQUIPE : ok.');
+
+    -- ------------------------------------------------------------------
+    -- 9. Gestion des employes : pointage par badge RFID (scenario Arduino)
+    --    EMPLOYE.BADGE = UID du badge (unique) ; POINTAGE = debut/fin de service
+    -- ------------------------------------------------------------------
+    SELECT COUNT(*) INTO n FROM user_tab_columns WHERE table_name = 'EMPLOYE' AND column_name = 'BADGE';
+    IF n = 0 THEN
+        EXECUTE IMMEDIATE 'ALTER TABLE EMPLOYE ADD (BADGE VARCHAR2(30) CONSTRAINT UQ_EMPLOYE_BADGE UNIQUE)';
+        DBMS_OUTPUT.PUT_LINE('9. Colonne EMPLOYE.BADGE ajoutee.');
+    END IF;
+    SELECT COUNT(*) INTO n FROM user_tables WHERE table_name = 'POINTAGE';
+    IF n = 0 THEN
+        EXECUTE IMMEDIATE 'CREATE TABLE POINTAGE (
+            ID_POINTAGE NUMBER CONSTRAINT PK_POINTAGE PRIMARY KEY,
+            ID_EMPLOYE  NUMBER NOT NULL
+                        CONSTRAINT FK_POINTAGE_EMPLOYE REFERENCES EMPLOYE (ID_EMPLOYE) ON DELETE CASCADE,
+            DEBUT       DATE   NOT NULL,
+            FIN         DATE,
+            CONSTRAINT CK_POINTAGE_FIN CHECK (FIN IS NULL OR FIN >= DEBUT))';
+        DBMS_OUTPUT.PUT_LINE('9. Table POINTAGE creee.');
+    END IF;
+    -- les notifications acceptent l'action POINTAGE
+    --    (contrainte recreee a chaque fois : Oracle 11g ne permet pas de lire son texte avec LIKE)
+    SELECT COUNT(*) INTO n FROM user_constraints WHERE constraint_name = 'CK_NOTIFICATION_ACTION';
+    IF n > 0 THEN
+        EXECUTE IMMEDIATE 'ALTER TABLE NOTIFICATION DROP CONSTRAINT CK_NOTIFICATION_ACTION';
+    END IF;
+    EXECUTE IMMEDIATE 'ALTER TABLE NOTIFICATION ADD CONSTRAINT CK_NOTIFICATION_ACTION CHECK (ACTION IN '
+                   || '(''AJOUT'', ''MODIFICATION'', ''SUPPRESSION'', ''AFFECTATION'', ''MOT_DE_PASSE'', ''POINTAGE''))';
+    DBMS_OUTPUT.PUT_LINE('9. Pointage par badge : ok.');
 END;
 /
 

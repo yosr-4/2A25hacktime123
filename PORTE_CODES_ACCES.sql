@@ -1,0 +1,70 @@
+-- =====================================================================
+-- PORTE D'ACCUEIL PAR CODE : tables necessaires
+-- A executer dans Oracle SQL Developer (connexion hackathon) avec F5 (Executer le script).
+-- Les tables PARTICIPANT, EQUIPE et COMPETITION ne sont PAS modifiees.
+-- L'application cree aussi ces tables toute seule au demarrage : ce script est facultatif
+-- mais utile pour voir / preparer les donnees.
+-- =====================================================================
+
+-- 1) Arrivee des equipes (premiere entree d'un membre)
+CREATE TABLE ACCUEIL_EQUIPE (
+    ID_EQUIPE    NUMBER PRIMARY KEY,
+    DATE_ARRIVEE DATE DEFAULT SYSDATE NOT NULL,
+    CONSTRAINT FK_ACCUEIL_EQUIPE FOREIGN KEY (ID_EQUIPE)
+        REFERENCES EQUIPE (ID_EQUIPE) ON DELETE CASCADE
+);
+-- (ORA-00955 : la table existe deja -> ignorer)
+
+-- 2) Code personnel (6 chiffres, unique) de chaque participant
+CREATE TABLE CODE_ACCES_PARTICIPANT (
+    ID_PARTICIPANT NUMBER PRIMARY KEY,
+    CODE_ACCES     VARCHAR2(6) NOT NULL,
+    DATE_CREATION  DATE DEFAULT SYSDATE NOT NULL,
+    CONSTRAINT UQ_CODE_ACCES UNIQUE (CODE_ACCES),
+    CONSTRAINT CK_CODE_ACCES CHECK (LENGTH(CODE_ACCES) = 6),
+    CONSTRAINT FK_CODE_PARTICIPANT FOREIGN KEY (ID_PARTICIPANT)
+        REFERENCES PARTICIPANT (ID_PARTICIPANT) ON DELETE CASCADE
+);
+
+-- 3) Journal de la porte : chaque code tape (autorise ou refuse)
+CREATE SEQUENCE SEQ_JOURNAL_PORTE START WITH 1 INCREMENT BY 1 NOCACHE;
+
+CREATE TABLE JOURNAL_PORTE (
+    ID_ENTREE      NUMBER PRIMARY KEY,
+    ID_PARTICIPANT NUMBER,
+    CODE_SAISI     VARCHAR2(20),
+    RESULTAT       VARCHAR2(30) NOT NULL,   -- AUTORISE, CODE_INCONNU, CODE_INVALIDE, COMPETITION_CLOSE
+    DATE_ENTREE    DATE DEFAULT SYSDATE NOT NULL,
+    CONSTRAINT FK_JOURNAL_PORTE_PART FOREIGN KEY (ID_PARTICIPANT)
+        REFERENCES PARTICIPANT (ID_PARTICIPANT) ON DELETE SET NULL
+);
+
+-- 4) Donner un code unique a chaque participant qui n'en a pas encore
+DECLARE
+    v_code VARCHAR2(6);
+BEGIN
+    FOR p IN (SELECT ID_PARTICIPANT FROM PARTICIPANT
+              WHERE ID_PARTICIPANT NOT IN (SELECT ID_PARTICIPANT FROM CODE_ACCES_PARTICIPANT)) LOOP
+        LOOP
+            v_code := TO_CHAR(TRUNC(DBMS_RANDOM.VALUE(100000, 1000000)));
+            BEGIN
+                INSERT INTO CODE_ACCES_PARTICIPANT (ID_PARTICIPANT, CODE_ACCES) VALUES (p.ID_PARTICIPANT, v_code);
+                EXIT;
+            EXCEPTION WHEN DUP_VAL_ON_INDEX THEN NULL;   -- code deja pris : on en tire un autre
+            END;
+        END LOOP;
+    END LOOP;
+    COMMIT;
+END;
+/
+
+-- Verifications
+SELECT p.ID_PARTICIPANT, p.PRENOM, p.NOM, e.NOM_EQUIPE, a.CODE_ACCES
+FROM PARTICIPANT p
+LEFT JOIN CODE_ACCES_PARTICIPANT a ON a.ID_PARTICIPANT = p.ID_PARTICIPANT
+LEFT JOIN EQUIPE e ON e.ID_EQUIPE = p.ID_EQUIPE
+ORDER BY e.NOM_EQUIPE, p.NOM;
+
+-- SELECT j.DATE_ENTREE, p.PRENOM, p.NOM, j.CODE_SAISI, j.RESULTAT
+-- FROM JOURNAL_PORTE j LEFT JOIN PARTICIPANT p ON p.ID_PARTICIPANT = j.ID_PARTICIPANT
+-- ORDER BY j.DATE_ENTREE DESC;

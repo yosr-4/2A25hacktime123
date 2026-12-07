@@ -1,4 +1,7 @@
+#include <QRegularExpressionValidator>
+#include <QFile>
 #include "equipes.h"
+#include "porteaccueil.h"
 #include <QString>
 #include <QMainWindow>
 #include <QWidget>
@@ -1777,6 +1780,16 @@ void GestionEquipes::initialiserPanneauDroit()
     layout->addWidget(btnRapportPDF);
     connect(btnRapportPDF, &QPushButton::clicked, this, &GestionEquipes::genererRapportPDF);
 
+    QPushButton *btnPorte = new QPushButton("🚪  Porte d'accueil (Arduino)", contenu);
+    btnPorte->setObjectName("btnPorteAccueil");
+    btnPorte->setMinimumHeight(40);
+    btnPorte->setStyleSheet(
+        "QPushButton#btnPorteAccueil{background:#F0FDF4;color:#166534;"
+        "border:1px solid #BBF7D0;border-radius:8px;font-weight:700;padding:8px;}"
+        "QPushButton#btnPorteAccueil:hover{background:#DCFCE7;border-color:#4ADE80;}");
+    layout->addWidget(btnPorte);
+    connect(btnPorte, &QPushButton::clicked, this, &GestionEquipes::ouvrirPorteAccueil);
+
     QLabel *titreAjout = new QLabel("＋  Ajouter une équipe", contenu);
     titreAjout->setStyleSheet("font-size:15px;font-weight:700;color:#1E293B;");
     layout->addWidget(titreAjout);
@@ -3536,3 +3549,204 @@ bool GestionEquipes::chargerEquipesDepuisOracle()
     qDebug() << "Nombre d'equipes chargees :" << toutesLesEquipes.size();
     return true;
 }
+
+
+void GestionEquipes::ouvrirPorteAccueil()
+{
+    // Scénario Arduino : le participant tape son code sur le clavier, Qt vérifie dans Oracle, le moteur ouvre la porte.
+    if (!porte) porte = new PorteAccueil(this);
+    porte->connecter();
+    PorteAccueil::assurerTables();
+    PorteAccueil::genererCodesManquants();
+
+    QDialog dlg(this);
+    dlg.setWindowTitle("Porte d'accueil");
+    dlg.resize(820, 600);
+    QVBoxLayout *root = new QVBoxLayout(&dlg);
+    root->setContentsMargins(18, 16, 18, 14);
+    root->setSpacing(10);
+
+    QLabel *titre = new QLabel("🚪  Porte d'accueil — accès par code personnel", &dlg);
+    titre->setStyleSheet("font-size:18px;font-weight:800;color:#0F172A;");
+    root->addWidget(titre);
+    QLabel *info = new QLabel(
+        "Chaque participant possède un code à 6 chiffres. Il le tape sur le clavier de la borne puis « # » : "
+        "Qt vérifie le code dans Oracle, l'inscrit dans le journal et commande le moteur qui ouvre la porte. "
+        "Un code inconnu laisse la porte fermée.", &dlg);
+    info->setStyleSheet("font-size:12px;color:#64748B;");
+    info->setWordWrap(true);
+    root->addWidget(info);
+
+    QLabel *etat = new QLabel(&dlg);
+    root->addWidget(etat);
+    auto majEtat = [&]() {
+        const bool ok = porte->estConnecte();
+        etat->setText((ok ? "● " : "○ ") + porte->etat());
+        etat->setStyleSheet(QString("font-size:12px;font-weight:600;color:%1;").arg(ok ? "#15803D" : "#94A3B8"));
+    };
+    majEtat();
+
+    // Dernier message brut reçu de la carte : montre si le clavier envoie bien « K|123456 »
+    QLabel *dernierMessage = new QLabel("Dernier message de la carte : aucun", &dlg);
+    dernierMessage->setStyleSheet("font-size:12px;color:#64748B;");
+    root->addWidget(dernierMessage);
+    connect(porte, &PorteAccueil::ligneRecue, &dlg, [&](const QString &ligne) {
+        if (!ligne.startsWith("D|"))                 // les « D| » (saisie en direct) sont affichés ailleurs
+            dernierMessage->setText("Dernier message de la carte : " + ligne);
+    });
+
+    // Saisie manuelle : permet de tester sans clavier branché
+    QHBoxLayout *saisie = new QHBoxLayout;
+    saisie->addWidget(new QLabel("Tester un code :", &dlg));
+    QLineEdit *champCode = new QLineEdit(&dlg);
+    champCode->setPlaceholderText("123456");
+    champCode->setMaxLength(6);
+    champCode->setValidator(new QRegularExpressionValidator(QRegularExpression("^[0-9]{0,6}$"), champCode));
+    champCode->setMaximumWidth(140);
+    QPushButton *btnVerifier = new QPushButton("✅  Vérifier le code", &dlg);
+    btnVerifier->setStyleSheet("QPushButton{background:#16A34A;color:white;border:0;border-radius:8px;"
+                               "font-weight:700;padding:8px 14px;}QPushButton:hover{background:#15803D;}");
+    saisie->addWidget(champCode);
+    saisie->addWidget(btnVerifier);
+    saisie->addStretch();
+    root->addLayout(saisie);
+
+    QLabel *resultat = new QLabel("En attente d'un code (clavier ou test manuel).", &dlg);
+    resultat->setWordWrap(true);
+    resultat->setMinimumHeight(40);
+    resultat->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    resultat->setStyleSheet("font-size:12px;color:#64748B;");
+    root->addWidget(resultat);
+
+    QLabel *titreJournal = new QLabel("Dernières entrées", &dlg);
+    titreJournal->setStyleSheet("font-weight:700;color:#334155;");
+    root->addWidget(titreJournal);
+
+    QTableWidget *table = new QTableWidget(&dlg);
+    table->setColumnCount(4);
+    table->setHorizontalHeaderLabels({"Heure", "Participant", "Équipe", "Résultat"});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setAlternatingRowColors(true);
+    table->verticalHeader()->setVisible(false);
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    root->addWidget(table, 1);
+
+    auto rafraichir = [&]() {
+        const QList<QStringList> lignes = PorteAccueil::dernieresEntrees(15);
+        table->setRowCount(lignes.size());
+        for (int r = 0; r < lignes.size(); ++r)
+            for (int c = 0; c < 4; ++c)
+                table->setItem(r, c, new QTableWidgetItem(lignes[r][c]));
+    };
+    rafraichir();
+
+    auto afficher = [&](const PorteAccueil::Resultat &r) {
+        resultat->setText(r.message);
+        resultat->setStyleSheet(QString("font-size:12px;font-weight:700;color:%1;")
+                                    .arg(r.autorise ? "#15803D" : "#B91C1C"));
+    };
+    // Un code tapé sur le clavier de la borne arrive ici automatiquement.
+    connect(porte, &PorteAccueil::codeTraite, &dlg, [&](const PorteAccueil::Resultat &r) {
+        afficher(r);
+        rafraichir();
+    });
+
+    auto verifierSaisie = [&]() {
+        if (champCode->text().isEmpty()) return;
+        porte->traiterCode(champCode->text());      // le résultat s'affiche via le signal codeTraite
+        champCode->clear();
+        majEtat();
+    };
+    // Les chiffres tapés sur le clavier de la borne apparaissent en direct dans ce champ.
+    connect(porte, &PorteAccueil::saisieClavier, &dlg, [&](const QString &chiffres) {
+        champCode->setText(chiffres);
+    });
+    connect(btnVerifier, &QPushButton::clicked, &dlg, verifierSaisie);
+    connect(champCode, &QLineEdit::returnPressed, &dlg, verifierSaisie);
+
+    // Liste des codes (à remettre aux participants) + export
+    QPushButton *btnCodes = new QPushButton("🔑  Codes d'accès des participants", &dlg);
+    QPushButton *btnReco = new QPushButton("Reconnecter", &dlg);
+    QPushButton *btnFermer = new QPushButton("Fermer", &dlg);
+    QHBoxLayout *bas = new QHBoxLayout;
+    bas->addWidget(btnCodes);
+    bas->addWidget(btnReco);
+    bas->addStretch();
+    bas->addWidget(btnFermer);
+    root->addLayout(bas);
+
+    connect(btnFermer, &QPushButton::clicked, &dlg, &QDialog::accept);
+    connect(btnReco, &QPushButton::clicked, &dlg, [&]() { porte->connecter(); majEtat(); });
+    connect(btnCodes, &QPushButton::clicked, &dlg, [&]() {
+        QDialog dc(&dlg);
+        dc.setWindowTitle("Codes d'accès");
+        dc.resize(620, 520);
+        QVBoxLayout *l = new QVBoxLayout(&dc);
+        QLabel *t = new QLabel("🔑  Codes d'accès des participants", &dc);
+        t->setStyleSheet("font-size:16px;font-weight:800;color:#0F172A;");
+        l->addWidget(t);
+        QLabel *n = new QLabel("Chaque code est unique. Il figure aussi sur le badge PDF du participant.", &dc);
+        n->setStyleSheet("font-size:12px;color:#64748B;");
+        l->addWidget(n);
+
+        QTableWidget *tc = new QTableWidget(&dc);
+        tc->setColumnCount(3);
+        tc->setHorizontalHeaderLabels({"Participant", "Équipe", "Code"});
+        tc->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        tc->setAlternatingRowColors(true);
+        tc->verticalHeader()->setVisible(false);
+        tc->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        tc->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+        tc->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        l->addWidget(tc, 1);
+
+        QList<QStringList> codes;
+        auto charger = [&]() {
+            codes = PorteAccueil::listerCodes();
+            tc->setRowCount(codes.size());
+            for (int r = 0; r < codes.size(); ++r)
+                for (int c = 0; c < 3; ++c)
+                    tc->setItem(r, c, new QTableWidgetItem(codes[r][c]));
+        };
+        charger();
+
+        QHBoxLayout *b = new QHBoxLayout;
+        QPushButton *btnGen = new QPushButton("Générer les codes manquants", &dc);
+        QPushButton *btnCsv = new QPushButton("Exporter en CSV", &dc);
+        QPushButton *btnOk = new QPushButton("Fermer", &dc);
+        b->addWidget(btnGen);
+        b->addWidget(btnCsv);
+        b->addStretch();
+        b->addWidget(btnOk);
+        l->addLayout(b);
+
+        connect(btnOk, &QPushButton::clicked, &dc, &QDialog::accept);
+        connect(btnGen, &QPushButton::clicked, &dc, [&]() {
+            const int crees = PorteAccueil::genererCodesManquants();
+            charger();
+            QMessageBox::information(&dc, "Codes d'accès", QString("%1 code(s) créé(s).").arg(crees));
+        });
+        connect(btnCsv, &QPushButton::clicked, &dc, [&]() {
+            const QString chemin = QFileDialog::getSaveFileName(&dc, "Exporter les codes", "codes_acces.csv",
+                                                                "Fichiers CSV (*.csv)");
+            if (chemin.isEmpty()) return;
+            QFile f(chemin);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                QMessageBox::warning(&dc, "Codes d'accès", "Impossible d'écrire le fichier.");
+                return;
+            }
+            QString contenu = "Participant;Équipe;Code\n";
+            for (const QStringList &ligne : codes) contenu += ligne.join(';') + "\n";
+            f.write("\xEF\xBB\xBF");                 // BOM UTF-8 : Excel affiche bien les accents
+            f.write(contenu.toUtf8());
+        });
+        dc.exec();
+    });
+
+    dlg.exec();
+}
+

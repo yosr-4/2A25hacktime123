@@ -799,6 +799,49 @@ QList<LigneRapport> Employe::toutRepartir()
     return rapport;
 }
 
+// Une compétition ajoutée dans le module Compétitions est d'abord confiée à
+// l'administrateur (premier employé). Elle est ensuite confiée à l'employé le
+// moins chargé, libre à ces dates : même règle que « Tout répartir ».
+LigneRapport Employe::affecterNouvelle(int idCompetition)
+{
+    const QList<Employe> employes = Employe::tous();
+    QList<CompetitionGeree> competitions = CompetitionGeree::toutes();
+
+    LigneRapport ligne;
+    ligne.deplacee = false;
+    const int pos = indexDe(idCompetition, competitions);
+    if (pos < 0) {
+        ligne.raison = "compétition introuvable";
+        return ligne;
+    }
+    CompetitionGeree &c = competitions[pos];
+    const QList<int> anciens = c.responsables;
+    ligne.competition = c;
+    ligne.ancien = nomsDe(anciens, employes);
+    if (!c.estActive()) {
+        ligne.raison = "compétition terminée : responsable conservé";
+        return ligne;
+    }
+
+    c.responsables.clear();
+    const int choix = choisir(c, employes, competitions, -1, 0);
+    if (choix < 0) {
+        c.responsables = anciens;
+        ligne.raison = "aucun organisateur n'est libre à ces dates, le responsable actuel est conservé";
+        return ligne;
+    }
+    const int nouveau = employes.at(choix).id;
+    ligne.nouveau = employes.at(choix).nomComplet();
+    if (anciens == QList<int>() << nouveau) {
+        ligne.deplacee = true;      // déjà le bon responsable
+        return ligne;
+    }
+    ligne.deplacee = CompetitionGeree::changerResponsable(idCompetition, nouveau);
+    if (!ligne.deplacee)
+        ligne.raison = "la modification n'a pas pu être enregistrée";
+    return ligne;
+}
+
 // ======================================================================
 //  Employés de démonstration
 // ======================================================================

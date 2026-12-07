@@ -7,6 +7,7 @@
 #include <QStringList>
 
 class QResizeEvent;
+class PorteAccueil;
 
 class QPushButton;
 class QTextEdit;
@@ -56,12 +57,14 @@ private slots:
     void ouvrirSmartTeamAdvisor();
     void ouvrirTeamProximity();
     void genererRapportPDF();
+    void ouvrirPorteAccueil();
 
 private:
     Ui::GestionEquipes *ui;
     QList<Equipe> toutesLesEquipes;
     QList<Equipe> equipesAffichees;
     int currentPage = 1;
+    PorteAccueil *porte = nullptr;
 
     QFrame *panneauDroit = nullptr;
     QScrollArea *pageScrollArea = nullptr;
