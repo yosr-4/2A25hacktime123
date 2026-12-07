@@ -33,6 +33,7 @@ class QTimer;
 class QSystemTrayIcon;
 class QPushButton;
 class QTableWidget;
+class QComboBox;
 class StatsWidget;
 
 // Module Employés : compétition proche (rappel « aujourd'hui / demain / dans 2 jours »)
@@ -251,6 +252,7 @@ private:
     void lirePointeuseEmp();                                          // lignes reçues de l'Arduino
     void traiterBadgeEmp(const QString &badge);                       // début / fin de service
     void armerAssociationBadgeEmp();                                  // le prochain badge ira à l'employé choisi
+    void retirerBadgeEmp();                                           // l'employé choisi n'a plus de badge
     void rafraichirPointageEmp();
 
     Employe Etmp;                              // objet utilisé pour appeler supprimer()
@@ -282,6 +284,8 @@ private:
     QLabel *m_dernierPassageEmp = nullptr;
     QPushButton *m_boutonPointeuseEmp = nullptr;
     QPushButton *m_boutonAssocierEmp = nullptr;
+    QPushButton *m_boutonRetirerBadgeEmp = nullptr;
+    QComboBox *m_choixBadgeEmp = nullptr;       // employé qui recevra le prochain badge
     QTableWidget *m_tablePointageEmp = nullptr;
 };
 

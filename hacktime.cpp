@@ -33,6 +33,7 @@
 #include <QStackedWidget>
 // module Employés
 #include <QActionGroup>
+#include <QAbstractItemView>
 #include <QComboBox>
 #include <QFile>
 #include <QFileDialog>
@@ -3696,17 +3697,26 @@ void HackTime::preparerPointageEmp()
     m_boutonPointeuseEmp->setProperty("variante", "contour");
     m_boutonPointeuseEmp->setCursor(Qt::PointingHandCursor);
     actions->addWidget(m_boutonPointeuseEmp);
-    m_boutonAssocierEmp = new QPushButton("🔗  Associer le badge à l'employé sélectionné");
+    QLabel *libelleChoix = new QLabel("Employé :");
+    actions->addWidget(libelleChoix);
+    m_choixBadgeEmp = new QComboBox;
+    m_choixBadgeEmp->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_choixBadgeEmp->setMinimumWidth(220);
+    m_choixBadgeEmp->setCursor(Qt::PointingHandCursor);
+    actions->addWidget(m_choixBadgeEmp, 1);
+    m_boutonAssocierEmp = new QPushButton("🔗  Associer le prochain badge");
     m_boutonAssocierEmp->setProperty("variante", "primaire");
     m_boutonAssocierEmp->setCursor(Qt::PointingHandCursor);
-    m_boutonAssocierEmp->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    m_boutonAssocierEmp->setMinimumWidth(260);
-    actions->addWidget(m_boutonAssocierEmp, 1);
+    actions->addWidget(m_boutonAssocierEmp);
+    m_boutonRetirerBadgeEmp = new QPushButton("Retirer le badge");
+    m_boutonRetirerBadgeEmp->setProperty("variante", "danger");
+    m_boutonRetirerBadgeEmp->setCursor(Qt::PointingHandCursor);
+    actions->addWidget(m_boutonRetirerBadgeEmp);
     l->addLayout(actions);
 
-    QLabel *aide = new QLabel("L'employé passe son badge sur le lecteur : le 1er passage commence son service, "
-                              "le 2e le termine. Pour donner le badge à un employé, sélectionnez-le dans la liste, "
-                              "cliquez sur « Associer le badge » puis passez le badge.");
+    QLabel *aide = new QLabel("Choisissez l'employé, cliquez sur « Associer le prochain badge » puis passez le badge : "
+                              "il lui est attribué (chaque employé a son propre badge). Ensuite, le 1er passage "
+                              "commence son service et le 2e le termine.");
     aide->setProperty("texte", "discret");
     aide->setWordWrap(true);
     l->addWidget(aide);
@@ -3737,6 +3747,13 @@ void HackTime::preparerPointageEmp()
 
     connect(m_boutonPointeuseEmp, &QPushButton::clicked, this, [this]() { connecterPointeuseEmp(false); });
     connect(m_boutonAssocierEmp, &QPushButton::clicked, this, &HackTime::armerAssociationBadgeEmp);
+    connect(m_boutonRetirerBadgeEmp, &QPushButton::clicked, this, &HackTime::retirerBadgeEmp);
+    // autre employé choisi pendant l'attente du badge : c'est lui qui le recevra
+    connect(m_choixBadgeEmp, QOverload<int>::of(&QComboBox::activated), this, [this]() {
+        if (m_associationEmp != 0)
+            m_associationEmp = m_choixBadgeEmp->currentData().toInt();
+        rafraichirPointageEmp();
+    });
     connect(arduinoComp.getserial(), &QSerialPort::readyRead, this, &HackTime::lirePointeuseEmp);
 
     // toutes les 5 s : carte rebranchée ? durées des services en cours mises à jour
@@ -3804,9 +3821,9 @@ void HackTime::armerAssociationBadgeEmp()
         rafraichirPointageEmp();
         return;
     }
-    const Employe *e = employeParId(m_selectionEmp);
+    const Employe *e = employeParId(m_choixBadgeEmp->currentData().toInt());
     if (!e) {
-        messageEmp("Sélectionnez d'abord un employé dans la liste.", true);
+        messageEmp("Choisissez d'abord l'employé qui recevra le badge.", true);
         return;
     }
     if (!arduinoComp.estConnecte())
@@ -3814,6 +3831,25 @@ void HackTime::armerAssociationBadgeEmp()
     m_associationEmp = e->getId();
     rafraichirPointageEmp();
     messageEmp("Passez le badge sur le lecteur pour l'associer à " + e->nomComplet() + ".");
+}
+
+void HackTime::retirerBadgeEmp()
+{
+    const Employe *e = employeParId(m_choixBadgeEmp->currentData().toInt());
+    if (!e)
+        return;
+    const QString badge = Pointage::badgeDe(e->getId());
+    if (badge.isEmpty()) {
+        messageEmp(e->nomComplet() + " n'a pas de badge.", true);
+        return;
+    }
+    if (QMessageBox::question(this, "Retirer le badge",
+                              QString("Retirer le badge %1 à %2 ?\nSes pointages déjà enregistrés sont conservés.")
+                                  .arg(badge, e->nomComplet())) != QMessageBox::Yes)
+        return;
+    if (Pointage::retirerBadge(e->getId()))
+        notifierEmp("POINTAGE", QString("Badge %1 retiré à %2").arg(badge, e->nomComplet()));
+    rafraichirPointageEmp();
 }
 
 void HackTime::traiterBadgeEmp(const QString &badge)
@@ -3878,17 +3914,37 @@ void HackTime::rafraichirPointageEmp()
         return;
     connecterPointeuseEmp(true);
 
-    // bouton d'association : rappelle l'employé choisi
+    // liste des employés avec leur badge (pas reconstruite pendant que la liste est ouverte)
+    if (!m_choixBadgeEmp->view()->isVisible()) {
+        const QMap<int, QString> badges = Pointage::badges();
+        QStringList textes;
+        QList<int> ids;
+        for (const Employe &e : m_employes) {
+            ids << e.getId();
+            textes << e.nomComplet() + (badges.contains(e.getId()) ? "   —   💳 " + badges.value(e.getId())
+                                                                  : QString("   —   sans badge"));
+        }
+        bool identique = m_choixBadgeEmp->count() == textes.size();
+        for (int i = 0; identique && i < textes.size(); ++i)
+            identique = m_choixBadgeEmp->itemText(i) == textes.at(i) && m_choixBadgeEmp->itemData(i).toInt() == ids.at(i);
+        if (!identique) {
+            const int choisi = m_choixBadgeEmp->count() ? m_choixBadgeEmp->currentData().toInt() : m_selectionEmp;
+            m_choixBadgeEmp->clear();
+            for (int i = 0; i < textes.size(); ++i)
+                m_choixBadgeEmp->addItem(textes.at(i), ids.at(i));
+            const int index = m_choixBadgeEmp->findData(choisi);
+            m_choixBadgeEmp->setCurrentIndex(index >= 0 ? index : 0);
+        }
+    }
+
+    // bouton d'association : rappelle l'employé qui attend son badge
     if (m_associationEmp != 0) {
         const Employe *e = employeParId(m_associationEmp);
         m_boutonAssocierEmp->setText("⏳  Passez le badge pour " + (e ? e->nomComplet() : QString()) + "  (annuler)");
     } else {
-        const Employe *e = employeParId(m_selectionEmp);
-        const QString badge = e ? Pointage::badgeDe(e->getId()) : QString();
-        m_boutonAssocierEmp->setText(e ? QString("🔗  Associer le badge à %1%2").arg(e->nomComplet(),
-                                             badge.isEmpty() ? QString() : "  (badge " + badge + ")")
-                                       : QString("🔗  Associer le badge à l'employé sélectionné"));
+        m_boutonAssocierEmp->setText("🔗  Associer le prochain badge");
     }
+    m_boutonRetirerBadgeEmp->setEnabled(m_associationEmp == 0);
 
     const QList<Pointage> liste = Pointage::derniers(50);
     m_tablePointageEmp->clearContents();
