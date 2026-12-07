@@ -1,40 +1,57 @@
 /* =====================================================================
    HackTime - Scénario Arduino du module « Gestion des compétitions »
-   « Borne d'affichage des compétitions »  (LCD 16x2 I2C + 2 boutons)
+   « Borne de la compétition en cours »  (LCD Keypad Shield 1602, sans fil)
 
-   - L'écran LCD affiche la compétition envoyée par l'application Qt
-     (lue dans la base Oracle) :  ligne 1 = nom, ligne 2 = statut.
-   - Bouton SUIVANTE : compétition suivante              -> envoie "N" à Qt
-   - Bouton STATUT   : statut suivant, enregistré dans Oracle -> envoie "S" à Qt
-       (PLANIFIEE -> EN COURS -> TERMINEE ; Qt fait l'UPDATE puis renvoie l'affichage)
+   L'application Qt lit le planning dans la base Oracle (table PLANNING)
+   et envoie un écran toutes les 5 secondes. L'Arduino lit la ligne reçue
+   sur le port série et l'affiche :
+     ligne 1 = nom de la compétition en cours    ex. AI FOR GOODD
+     ligne 2 = planning d'un jour                ex. JOUR 1 LANCEMENT SALLE AMPHI 1 9H-17H
+               5 s plus tard                     ex. JOUR 2 CODING SALLE B1 9H-17H
+   Une ligne de plus de 16 caractères défile de droite à gauche.
 
    Message reçu de Qt (une ligne terminée par '\n') :
-     C|ligne1|ligne2      afficher une compétition
+     C|ligne1|ligne2      afficher deux lignes
 
-   Câblage :
-     LCD 16x2 I2C : SDA -> A4, SCL -> A5, VCC -> 5V, GND -> GND
-     Bouton SUIVANTE : D2 <-> GND   (INPUT_PULLUP : pas de résistance externe)
-     Bouton STATUT   : D3 <-> GND
-   Bibliothèque : « LiquidCrystal I2C » (Frank de Brabander).
+   Matériel : Arduino Uno + LCD Keypad Shield 1602 enfiché dessus (aucun fil).
+   Le shield relie l'écran aux broches : RS -> 8, E -> 9, D4..D7 -> 4..7,
+   rétroéclairage -> 10 (laissé tel quel), boutons -> A0 (non utilisés).
+   Contraste : petite vis du potentiomètre bleu sur le shield.
+   Bibliothèque : « LiquidCrystal » (déjà incluse dans Arduino IDE).
    ===================================================================== */
-#include <Wire.h>
-#include <LiquidCrystal_I2C.h>
+#include <LiquidCrystal.h>
 
-LiquidCrystal_I2C lcd(0x27, 16, 2);   // si l'écran reste vide : essayer l'adresse 0x3F
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);   // RS, E, D4, D5, D6, D7 (LCD Keypad Shield)
 
-const int BTN_SUIVANTE = 2;
-const int BTN_STATUT = 3;
+const int LARGEUR = 16;
+const int PAUSE = 3;                  // attente au début et à la fin du défilement
+const unsigned long VITESSE = 180;    // ms entre deux décalages (une ligne défile en moins de 5 s)
 
-String recu;                          // ligne en cours de réception
-int etatSuiv = HIGH, etatStatut = HIGH;
-unsigned long dernierAppui = 0;
+String recu;                          // message en cours de réception
+String ligne1, ligne2;                // texte affiché
+int pos1 = 0, pos2 = 0;               // position du défilement de chaque ligne
+unsigned long dernierDecalage = 0;
 
-void afficher(const String &l1, const String &l2) {
-  lcd.clear();
+// les 16 caractères visibles d'une ligne, à partir de la position pos
+String fenetre(const String &s, int pos) {
+  if (pos < 0) pos = 0;
+  String f = s.substring(pos, pos + LARGEUR);
+  while (f.length() < LARGEUR) f += ' ';
+  return f;
+}
+
+void dessiner() {
   lcd.setCursor(0, 0);
-  lcd.print(l1.substring(0, 16));
+  lcd.print(fenetre(ligne1, pos1));
   lcd.setCursor(0, 1);
-  lcd.print(l2.substring(0, 16));
+  lcd.print(fenetre(ligne2, pos2));
+}
+
+// ligne trop longue : un caractère de plus vers la gauche, puis on recommence
+void avancer(const String &s, int &pos) {
+  if ((int)s.length() <= LARGEUR) return;
+  pos++;
+  if (pos > (int)s.length() - LARGEUR + PAUSE) pos = -PAUSE;
 }
 
 // traite un message de Qt : "C|ligne1|ligne2"
@@ -43,42 +60,38 @@ void traiter(const String &ligne) {
   const int p1 = ligne.indexOf('|');
   const int p2 = ligne.indexOf('|', p1 + 1);
   if (p1 < 0) return;
-  const String l1 = (p2 > 0) ? ligne.substring(p1 + 1, p2) : ligne.substring(p1 + 1);
-  const String l2 = (p2 > 0) ? ligne.substring(p2 + 1) : "";
-  afficher(l1, l2);
-}
-
-// bouton appuyé (passage de relâché à appuyé) -> envoie la commande à Qt
-void lireBouton(int broche, int &ancien, const char *commande) {
-  const int etat = digitalRead(broche);
-  if (etat == LOW && ancien == HIGH && millis() - dernierAppui > 250) {   // anti-rebond
-    Serial.println(commande);
-    dernierAppui = millis();
-  }
-  ancien = etat;
+  ligne1 = (p2 > 0) ? ligne.substring(p1 + 1, p2) : ligne.substring(p1 + 1);
+  ligne2 = (p2 > 0) ? ligne.substring(p2 + 1) : "";
+  pos1 = -PAUSE;
+  pos2 = -PAUSE;
+  dessiner();
 }
 
 void setup() {
   Serial.begin(9600);
-  pinMode(BTN_SUIVANTE, INPUT_PULLUP);
-  pinMode(BTN_STATUT, INPUT_PULLUP);
-  lcd.init();
-  lcd.backlight();
-  afficher("HACKTIME", "EN ATTENTE PC...");
+  lcd.begin(16, 2);
+  ligne1 = "HACKTIME";
+  ligne2 = "EN ATTENTE PC...";
+  dessiner();
 }
 
 void loop() {
-  lireBouton(BTN_SUIVANTE, etatSuiv, "N");
-  lireBouton(BTN_STATUT, etatStatut, "S");
-
+  // lecture du port série : on garde les caractères jusqu'à la fin de ligne
   while (Serial.available()) {
     const char c = Serial.read();
     if (c == '\n') {
       recu.trim();
       traiter(recu);
       recu = "";
-    } else if (recu.length() < 60) {
+    } else if (recu.length() < 100) {
       recu += c;
     }
+  }
+  // défilement des lignes longues
+  if (millis() - dernierDecalage >= VITESSE) {
+    dernierDecalage = millis();
+    avancer(ligne1, pos1);
+    avancer(ligne2, pos2);
+    dessiner();
   }
 }

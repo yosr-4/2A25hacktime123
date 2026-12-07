@@ -1,3 +1,4 @@
+#include "equipes.h"
 #include "hacktime.h"
 #include "ui_hacktime.h"
 #include "competition.h"
@@ -19,6 +20,7 @@
 
 #include <QAction>
 #include <QDate>
+#include <QDebug>
 #include <QEvent>
 #include <QGuiApplication>
 #include <QIcon>
@@ -460,7 +462,8 @@ void HackTime::seConnecterComp()
 
     allerCompetitions();
     afficherComp();
-    envoyerArduinoComp();   // la borne affiche la première compétition
+    indexArduinoComp = 0;
+    envoyerArduinoComp();   // la borne affiche la compétition en cours et son planning
 }
 
 void HackTime::deconnexionComp()
@@ -2179,70 +2182,124 @@ void HackTime::remplirOngletStatsComp()
     zone->setWidget(contenu);   // l'ancien contenu est supprimé par la QScrollArea
 }
 
-// ----- SCÉNARIO ARDUINO : borne d'affichage des compétitions (LCD 16x2 + 2 boutons)
-//  Arduino -> Qt : "N" (bouton SUIVANTE), "S" (bouton STATUT)
-//  Qt -> Arduino : "C|ligne1|ligne2"  (ligne 1 = nom, ligne 2 = statut)
-//  Le bouton STATUT fait un UPDATE dans Oracle (Planifiée -> En cours -> Terminée),
-//  puis Qt relit la base : tableau, statistiques et écran LCD sont mis à jour.
+// ----- SCÉNARIO ARDUINO : borne de la compétition en cours (LCD 16x2, sans bouton)
+//  ligne 1 = nom de la compétition en cours
+//  ligne 2 = planning d'un jour, change toutes les 5 secondes :
+//      "JOUR 1 CODING SALLE B1 9H-17H"  ->  "JOUR 2 PITCH SALLE AMPHI 3 10H-18H"  -> ...
+//  Chaque écran vient d'une requête Oracle (classe métier) :
+//      SELECT JOUR, HEURE_DEBUT, HEURE_FIN, ACTIVITE, SALLE FROM PLANNING WHERE ID_COMPETITION = :id
+//  Qt -> Arduino : "C|ligne1|ligne2" ; l'Arduino lit la ligne et l'affiche
+//  (une ligne de plus de 16 caractères défile sur l'écran).
+//  Compétition en cours = statut « En cours » ou date du jour entre la date de début et de fin.
+//  S'il n'y en a pas : la prochaine compétition. S'il y en a plusieurs : l'une après l'autre.
+static const int DELAI_BORNE_MS = 5000;
+
 void HackTime::initArduinoComp()
 {
+    // la minuterie tourne même sans carte : les messages sont alors visibles dans
+    // « Sortie de l'application » de Qt Creator (test de la liaison avec Oracle sans Arduino)
+    minuterieArduinoComp = new QTimer(this);
+    minuterieArduinoComp->setInterval(DELAI_BORNE_MS);
+    connect(minuterieArduinoComp, &QTimer::timeout, this, &HackTime::ecranSuivantArduinoComp);
+
     const int r = arduinoComp.connect_arduino();
     if (r != 0) {
         ui->bellComp->setToolTip(r == -1 ? "Borne Arduino non branchée" : "Borne Arduino : port occupé");
         return;
     }
     ui->bellComp->setToolTip("Borne Arduino connectée sur " + arduinoComp.getarduino_port_name());
-    connect(arduinoComp.getserial(), &QSerialPort::readyRead, this, &HackTime::lireArduinoComp);
 }
 
-// texte pour l'écran LCD : majuscules, sans accents, 16 caractères au plus
+// texte pour l'écran LCD : majuscules, sans accents (le LCD n'a pas les lettres accentuées)
 static QString texteLcd(const QString &t)
 {
     QString s = t.toUpper().normalized(QString::NormalizationForm_D);
     s.remove(QRegularExpression("[^\\x20-\\x7E]"));
-    return s.left(16);
+    s.remove('|');                       // '|' sépare les deux lignes dans le message
+    return s.simplified().left(40);
 }
 
-// envoie à la borne la compétition numéro indexArduinoComp (lue dans Oracle)
+// "09:00" -> "9H", "09:30" -> "9H30"
+static QString heureCourte(const QString &hhmm)
+{
+    const QTime t = QTime::fromString(hhmm, "HH:mm");
+    if (!t.isValid()) return hhmm;
+    return t.minute() ? QString("%1H%2").arg(t.hour()).arg(t.minute(), 2, 10, QChar('0'))
+                      : QString("%1H").arg(t.hour());
+}
+
+// compétitions à montrer sur la borne : celles en cours, sinon la prochaine
+static QVector<Competition> competitionsBorne(const QVector<Competition> &toutes)
+{
+    const QDate aujourdhui = QDate::currentDate();
+    QVector<Competition> enCours;
+    for (const Competition &c : toutes)
+        if (c.getStatut() == "En cours" || (c.getDateDebut() <= aujourdhui && aujourdhui <= c.getDateFin()))
+            enCours.append(c);
+    if (!enCours.isEmpty()) return enCours;
+
+    int prochaine = -1;                  // date de début la plus proche à partir d'aujourd'hui
+    for (int i = 0; i < toutes.size(); ++i)
+        if (toutes.at(i).getDateDebut() >= aujourdhui
+            && (prochaine < 0 || toutes.at(i).getDateDebut() < toutes.at(prochaine).getDateDebut()))
+            prochaine = i;
+    if (prochaine >= 0) return {toutes.at(prochaine)};
+    return {};
+}
+
+void HackTime::ecrireLcdComp(const QString &ligne1, const QString &ligne2)
+{
+    const QString message = QString("C|%1|%2").arg(texteLcd(ligne1), texteLcd(ligne2));
+    qDebug().noquote() << "Borne LCD" << (arduinoComp.estConnecte() ? "(envoyé) :" : "(carte absente) :") << message;
+    if (arduinoComp.estConnecte())
+        arduinoComp.write_to_arduino((message + "\n").toLatin1());
+}
+
+// (re)démarre la borne au premier jour
+// (appelé après la connexion et après chaque ajout / modification / suppression)
 void HackTime::envoyerArduinoComp()
 {
-    if (!arduinoComp.estConnecte()) return;
-    QString l1 = "AUCUNE", l2 = "COMPETITION";
-    if (!listeComp.isEmpty()) {
-        indexArduinoComp = (indexArduinoComp % listeComp.size() + listeComp.size()) % listeComp.size();
-        const Competition &c = listeComp.at(indexArduinoComp);
-        l1 = c.getNom();
-        l2 = c.getStatut();          // PLANIFIEE, EN COURS ou TERMINEE
-    }
-    arduinoComp.write_to_arduino(QString("C|%1|%2\n").arg(texteLcd(l1), texteLcd(l2)).toLatin1());
+    if (!minuterieArduinoComp) return;
+    jourArduinoComp = 0;
+    ecranSuivantArduinoComp();
+    minuterieArduinoComp->start();       // relance le compte des 5 secondes
 }
 
-// commandes reçues de la borne (une commande par ligne)
-void HackTime::lireArduinoComp()
+// un écran : lit le planning dans Oracle et envoie le jour suivant à l'Arduino
+void HackTime::ecranSuivantArduinoComp()
 {
-    tamponArduinoComp += arduinoComp.read_from_arduino();
-    int fin;
-    while ((fin = tamponArduinoComp.indexOf('\n')) >= 0) {
-        const QString cmd = QString::fromLatin1(tamponArduinoComp.left(fin)).trimmed();
-        tamponArduinoComp.remove(0, fin + 1);
-        if (roleComp.isEmpty() || listeComp.isEmpty()) continue;   // personne de connecté au module
-
-        if (cmd == "N") {                       // SUIVANTE : compétition suivante
-            ++indexArduinoComp;
-            envoyerArduinoComp();
-        } else if (cmd == "S") {                // STATUT : statut suivant, enregistré dans Oracle
-            const Competition c = listeComp.at(indexArduinoComp % listeComp.size());
-            const QString suivant = c.getStatut() == "Planifiée" ? "En cours"
-                                  : c.getStatut() == "En cours"  ? "Terminée"
-                                                                 : "Planifiée";   // après Terminée : on recommence
-            if (!Competition::changerStatut(c.getId(), suivant)) continue;
-            const int id = c.getId();
-            afficherComp();                     // relit Oracle : tableau, statistiques, LCD
-            for (int i = 0; i < listeComp.size(); ++i)
-                if (listeComp.at(i).getId() == id) indexArduinoComp = i;
-            envoyerArduinoComp();
-        }
+    if (roleComp.isEmpty()) {            // personne n'est connecté au module
+        ecrireLcdComp("HACKTIME", "EN ATTENTE...");
+        return;
     }
+    const QVector<Competition> aAfficher = competitionsBorne(listeComp);
+    if (aAfficher.isEmpty()) {
+        ecrireLcdComp("AUCUNE", "COMPETITION");
+        return;
+    }
+    indexArduinoComp = (indexArduinoComp % aAfficher.size() + aAfficher.size()) % aAfficher.size();
+
+    // requête Oracle (classe métier) : le planning de chaque jour de la compétition
+    QVector<EtapePlanning> jours = Competition::planning(aAfficher.at(indexArduinoComp).getId());
+
+    // tous les jours ont été affichés : compétition en cours suivante (ou la même s'il n'y en a qu'une)
+    if (jourArduinoComp > 0 && jourArduinoComp >= jours.size()) {
+        indexArduinoComp = (indexArduinoComp + 1) % aAfficher.size();
+        jourArduinoComp = 0;
+        jours = Competition::planning(aAfficher.at(indexArduinoComp).getId());
+    }
+    const Competition c = aAfficher.at(indexArduinoComp);
+
+    if (jours.isEmpty()) {
+        ecrireLcdComp(c.getNom(), "PAS DE PLANNING");
+        jourArduinoComp = 1;             // au prochain écran : compétition suivante
+        return;
+    }
+    const EtapePlanning &j = jours.at(jourArduinoComp);
+    ecrireLcdComp(c.getNom(), QString("JOUR %1 %2 SALLE %3 %4-%5")
+                                  .arg(j.jour).arg(j.activite, j.salle,
+                                                   heureCourte(j.heureDebut), heureCourte(j.heureFin)));
+    ++jourArduinoComp;
 }
 
 // =====================================================================
@@ -2253,16 +2310,33 @@ void HackTime::lireArduinoComp()
 
 void HackTime::initEquipe()
 {
-    // Le panneau droit (ajout, statistiques, détails) est maintenant dans hacktime.ui :
-    // panneauDroitEquipes. Les graphiques sont à placer dans zoneCourbeEquipe et zoneBarresEquipe.
-    ui->comboNouvelleCompetitionEquipe->addItems({"Compétition 1", "Compétition 2"});
-    ui->comboNouvelleCompetitionEquipe->setCurrentIndex(-1);
-    ui->editDateEquipe->setText(QDate::currentDate().toString("dd/MM/yyyy"));
-    connect(ui->btnEffacerEquipe, &QPushButton::clicked, this, [this]() {
-        ui->editNomEquipe->clear();
-        ui->editDateEquipe->setText(QDate::currentDate().toString("dd/MM/yyyy"));
-        ui->comboNouvelleCompetitionEquipe->setCurrentIndex(-1);
-    });
+    // Module Équipes (equipes.h / equipes.cpp, classe GestionEquipes) : CRUD équipes, membres, chef,
+    // carte de répartition (Team Proximity), Smart Team Advisor et rapport PDF.
+    // Il remplace l'ancien contenu statique de la page : on garde la barre latérale de HackTime
+    // (widget_2) et on met le module à la place de l'ancien stackedWidget.
+    // pageEquipes contient un « horizontalLayoutWidget » à taille fixe (1311 x 671) créé dans Designer :
+    // c'est lui qui gardait la page petite. On le fait remplir toute la page (marges 0).
+    if (!ui->pageEquipes->layout()) {
+        auto *remplir = new QVBoxLayout(ui->pageEquipes);
+        remplir->setContentsMargins(0, 0, 0, 0);
+        remplir->setSpacing(0);
+        remplir->addWidget(ui->horizontalLayoutWidget);
+    }
+    ui->horizontalLayoutWidget->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+
+    QWidget *conteneur = ui->stackedWidget->parentWidget();
+    if (!conteneur->layout()) {
+        auto *disposition = new QHBoxLayout(conteneur);
+        disposition->setContentsMargins(0, 0, 0, 0);
+        disposition->setSpacing(9);
+        ui->widget_2->setFixedWidth(191);   // largeur de la barre latérale (comme dans hacktime.ui)
+        disposition->addWidget(ui->widget_2);
+        disposition->addWidget(ui->stackedWidget, 1);
+    }
+
+    auto *moduleEquipes = new GestionEquipes(ui->stackedWidget);
+    ui->stackedWidget->addWidget(moduleEquipes);
+    ui->stackedWidget->setCurrentWidget(moduleEquipes);
 }
 
 // =====================================================================

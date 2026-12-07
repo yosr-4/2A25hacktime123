@@ -198,13 +198,15 @@ private:
     QVector<double> equipesParMoisComp, participantsParMoisComp;
     QPixmap fondLogin, fondLoginAjuste;
     QPropertyAnimation *clignotementLoginComp = nullptr;
-    // scénario Arduino (borne d'affichage des compétitions)
+    // scénario Arduino (borne : nom de la compétition en cours + planning de chaque jour, toutes les 5 s)
     void initArduinoComp();
-    void envoyerArduinoComp();
-    void lireArduinoComp();
+    void envoyerArduinoComp();                 // (re)démarre l'affichage de la borne
+    void ecranSuivantArduinoComp();            // jour suivant (appelé toutes les 5 secondes)
+    void ecrireLcdComp(const QString &ligne1, const QString &ligne2);
     Arduino arduinoComp;
-    QByteArray tamponArduinoComp;
-    int indexArduinoComp = 0;
+    QTimer *minuterieArduinoComp = nullptr;    // change l'écran toutes les 5 secondes
+    int indexArduinoComp = 0;                  // compétition affichée (parmi celles en cours)
+    int jourArduinoComp = 0;                   // jour du planning affiché
     QPointer<QWidget> zoneCourbesStatsComp;  // zone du graphique dans l'onglet Statistiques
 
     // ----- MODULE EMPLOYE

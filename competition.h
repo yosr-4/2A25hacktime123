@@ -4,6 +4,8 @@
 //    Competition (id_competition, nom, theme, date_debut, date_fin,
 //                 nb_max_membres, statut, mode)
 //    Gerer       (#id_employe, #id_competition)   <- association n,n
+//    Planning    (id_planning, #id_competition, jour, heure_debut, heure_fin,
+//                 activite, salle)                 <- scénario Arduino (borne)
 //  « mode » est un mot réservé d'Oracle : la colonne s'appelle MODE_COMP.
 // =====================================================================
 #ifndef COMPETITION_H
@@ -16,6 +18,16 @@
 #include <QList>
 #include <QPair>
 #include <QVector>
+
+// le planning d'un jour de la compétition (une ligne de la table PLANNING)
+struct EtapePlanning
+{
+    int jour = 1;              // 1 = premier jour de la compétition
+    QString heureDebut;        // "09:00"
+    QString heureFin;          // "17:00"
+    QString activite;          // "CODING", "PITCH"...
+    QString salle;             // "B1", "AMPHI 3"...
+};
 
 class Competition
 {
@@ -60,7 +72,11 @@ public:
     static bool changerStatut(int id, const QString &statut);   // UPDATE du statut (scénario Arduino)
     static bool nomExiste(const QString &nom, int idExclu = 0);   // nom déjà utilisé ?
     static QVector<Competition> lister();    // SELECT, pour remplir le tableau de l'interface
-    static QList<QPair<int, QString>> listerJurys();   // employés JURY : {ID_EMPLOYE, « Prénom Nom »}
+    static QList<QPair<int, QString>> listerJurys();
+    // Planning (scénario Arduino) : SELECT du planning de chaque jour, trié par jour
+    static QVector<EtapePlanning> planning(int idCompetition);
+    // planning type créé pour une nouvelle compétition (un jour = une activité, une salle, des horaires)
+    static void creerPlanningParDefaut(int idCompetition, const QDate &debut, const QDate &fin);   // employés JURY : {ID_EMPLOYE, « Prénom Nom »}
     static QString derniereErreur();
     // connexion : gestion autorisée pour LOGIN + MDP (table EMPLOYE), sinon vide
     // TOUT, COMPETITIONS, EQUIPES, PARTICIPANTS, ATELIERS ou EMPLOYES

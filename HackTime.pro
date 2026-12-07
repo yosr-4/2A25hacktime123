@@ -28,6 +28,7 @@ SOURCES += \
     competition.cpp \
     connection.cpp \
     employe.cpp \
+    equipes.cpp \
     hacktime.cpp \
     main.cpp \
     motdepasseoublie.cpp \
@@ -45,6 +46,7 @@ HEADERS += \
     competition.h \
     connection.h \
     employe.h \
+    equipes.h \
     hacktime.h \
     motdepasseoublie.h \
     notification.h \
