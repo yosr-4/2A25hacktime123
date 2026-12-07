@@ -178,6 +178,27 @@ BEGIN
         EXECUTE IMMEDIATE 'ALTER TRIGGER ' || t.object_name || ' COMPILE';
     END LOOP;
     DBMS_OUTPUT.PUT_LINE('7. Triggers recompiles.');
+
+    -- ------------------------------------------------------------------
+    -- 8. Gestion des equipes : chef d'equipe, ville et position (equipes.cpp)
+    -- ------------------------------------------------------------------
+    FOR col IN (SELECT 'ID_CHEF' nom, 'NUMBER' typ FROM DUAL
+                UNION ALL SELECT 'VILLE', 'VARCHAR2(60)' FROM DUAL
+                UNION ALL SELECT 'LATITUDE', 'NUMBER(9,6)' FROM DUAL
+                UNION ALL SELECT 'LONGITUDE', 'NUMBER(9,6)' FROM DUAL) LOOP
+        SELECT COUNT(*) INTO n FROM user_tab_columns WHERE table_name = 'EQUIPE' AND column_name = col.nom;
+        IF n = 0 THEN
+            EXECUTE IMMEDIATE 'ALTER TABLE EQUIPE ADD (' || col.nom || ' ' || col.typ || ')';
+            DBMS_OUTPUT.PUT_LINE('8. Colonne EQUIPE.' || col.nom || ' ajoutee.');
+        END IF;
+    END LOOP;
+    SELECT COUNT(*) INTO n FROM user_constraints WHERE constraint_name = 'FK_EQUIPE_CHEF';
+    IF n = 0 THEN
+        EXECUTE IMMEDIATE 'ALTER TABLE EQUIPE ADD CONSTRAINT FK_EQUIPE_CHEF FOREIGN KEY (ID_CHEF) '
+                       || 'REFERENCES PARTICIPANT (ID_PARTICIPANT) ON DELETE SET NULL';
+        DBMS_OUTPUT.PUT_LINE('8. Cle FK_EQUIPE_CHEF ajoutee.');
+    END IF;
+    DBMS_OUTPUT.PUT_LINE('8. Colonnes de EQUIPE : ok.');
 END;
 /
 

@@ -2564,6 +2564,13 @@ void HackTime::initEmploye()
         rafraichirToutEmp();
     });
 
+    // Lien avec le module Compétitions : une compétition ajoutée par le bouton « Enregistrer »
+    // de la page Compétitions est confiée à l'employé le moins chargé (table GERER).
+    // (ce signal est traité après on_btnSaveComp_clicked, donc après l'INSERT)
+    for (const CompetitionGeree &c : CompetitionGeree::toutes())
+        m_dernierIdCompEmp = qMax(m_dernierIdCompEmp, c.id);
+    connect(ui->btnSaveComp, &QPushButton::clicked, this, &HackTime::affecterNouvellesCompetitionsEmp);
+
     m_employes = Employe::tous();
     if (!m_employes.isEmpty())
         m_selectionEmp = m_employes.first().getId();
@@ -3598,6 +3605,32 @@ void HackTime::changerResponsableEmp(int idCompetition, int idEmploye)
     notifierEmp("AFFECTATION", responsable
                     ? QString("« %1 » confiée à %2").arg(nomCompetition, responsable->nomComplet())
                     : QString("« %1 » n'a plus de responsable").arg(nomCompetition));
+    m_rapportVisibleEmp = false;
+    rafraichirToutEmp();
+    signalerNouvellesAlertesEmp(avant);
+}
+
+// Après « Enregistrer » dans la page Compétitions : chaque nouvelle compétition
+// (ID plus grand que le dernier connu) reçoit le responsable le moins chargé.
+void HackTime::affecterNouvellesCompetitionsEmp()
+{
+    const QList<int> avant = idsEnAlerte();
+    bool nouvelle = false;
+    for (const CompetitionGeree &c : CompetitionGeree::toutes()) {
+        if (c.id <= m_dernierIdCompEmp)
+            continue;
+        m_dernierIdCompEmp = c.id;
+        nouvelle = true;
+        const LigneRapport ligne = Employe::affecterNouvelle(c.id);
+        if (ligne.deplacee && !ligne.nouveau.isEmpty())
+            notifierEmp("AFFECTATION", QString("Nouvelle compétition « %1 » confiée à %2")
+                                           .arg(c.nom, ligne.nouveau));
+        else
+            notifierEmp("AFFECTATION", QString("Nouvelle compétition « %1 » : %2")
+                                           .arg(c.nom, ligne.raison));
+    }
+    if (!nouvelle)
+        return;
     m_rapportVisibleEmp = false;
     rafraichirToutEmp();
     signalerNouvellesAlertesEmp(avant);

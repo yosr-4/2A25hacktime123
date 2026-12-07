@@ -242,6 +242,7 @@ private:
     // compétitions qui commencent dans 0, 1 ou 2 jours et qui concernent le compte connecté
     QList<RappelCompetitionEmp> competitionsProchesEmp() const;
     void verifierRappelsEmp();                                        // rappels Windows (une fois par jour)
+    void affecterNouvellesCompetitionsEmp();                          // compétitions créées dans le module Compétitions
 
     Employe Etmp;                              // objet utilisé pour appeler supprimer()
     QList<Employe> m_employes;                  // employés lus dans la base
@@ -264,6 +265,7 @@ private:
     int m_dernierIdNotifEmp = 0;                // dernière notification déjà signalée
     QSystemTrayIcon *m_trayEmp = nullptr;       // notifications Windows (zone de notification)
     bool m_notifsWindowsEmp = true;             // réglage « Notifications Windows » (QSettings)
+    int m_dernierIdCompEmp = 0;                 // plus grand ID_COMPETITION déjà réparti
 };
 
 #endif // HACKTIME_H

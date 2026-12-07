@@ -139,6 +139,8 @@ public:
     static QList<Alerte> alertes(const QList<Employe> &employes, const QList<CompetitionGeree> &competitions);
     static QList<LigneRapport> corrigerAlertes();
     static QList<LigneRapport> toutRepartir();
+    // nouvelle compétition (créée dans le module Compétitions) : confiée à l'employé le moins chargé
+    static LigneRapport affecterNouvelle(int idCompetition);
 
     // Employés de démonstration : nombre ajouté, -1 en cas d'erreur
     static int ajouterDemo();
