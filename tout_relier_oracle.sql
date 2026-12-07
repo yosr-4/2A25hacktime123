@@ -199,6 +199,36 @@ BEGIN
         DBMS_OUTPUT.PUT_LINE('8. Cle FK_EQUIPE_CHEF ajoutee.');
     END IF;
     DBMS_OUTPUT.PUT_LINE('8. Colonnes de EQUIPE : ok.');
+
+    -- ------------------------------------------------------------------
+    -- 9. Gestion des employes : pointage par badge RFID (scenario Arduino)
+    --    EMPLOYE.BADGE = UID du badge (unique) ; POINTAGE = debut/fin de service
+    -- ------------------------------------------------------------------
+    SELECT COUNT(*) INTO n FROM user_tab_columns WHERE table_name = 'EMPLOYE' AND column_name = 'BADGE';
+    IF n = 0 THEN
+        EXECUTE IMMEDIATE 'ALTER TABLE EMPLOYE ADD (BADGE VARCHAR2(30) CONSTRAINT UQ_EMPLOYE_BADGE UNIQUE)';
+        DBMS_OUTPUT.PUT_LINE('9. Colonne EMPLOYE.BADGE ajoutee.');
+    END IF;
+    SELECT COUNT(*) INTO n FROM user_tables WHERE table_name = 'POINTAGE';
+    IF n = 0 THEN
+        EXECUTE IMMEDIATE 'CREATE TABLE POINTAGE (
+            ID_POINTAGE NUMBER CONSTRAINT PK_POINTAGE PRIMARY KEY,
+            ID_EMPLOYE  NUMBER NOT NULL
+                        CONSTRAINT FK_POINTAGE_EMPLOYE REFERENCES EMPLOYE (ID_EMPLOYE) ON DELETE CASCADE,
+            DEBUT       DATE   NOT NULL,
+            FIN         DATE,
+            CONSTRAINT CK_POINTAGE_FIN CHECK (FIN IS NULL OR FIN >= DEBUT))';
+        DBMS_OUTPUT.PUT_LINE('9. Table POINTAGE creee.');
+    END IF;
+    -- les notifications acceptent l'action POINTAGE
+    --    (contrainte recreee a chaque fois : Oracle 11g ne permet pas de lire son texte avec LIKE)
+    SELECT COUNT(*) INTO n FROM user_constraints WHERE constraint_name = 'CK_NOTIFICATION_ACTION';
+    IF n > 0 THEN
+        EXECUTE IMMEDIATE 'ALTER TABLE NOTIFICATION DROP CONSTRAINT CK_NOTIFICATION_ACTION';
+    END IF;
+    EXECUTE IMMEDIATE 'ALTER TABLE NOTIFICATION ADD CONSTRAINT CK_NOTIFICATION_ACTION CHECK (ACTION IN '
+                   || '(''AJOUT'', ''MODIFICATION'', ''SUPPRESSION'', ''AFFECTATION'', ''MOT_DE_PASSE'', ''POINTAGE''))';
+    DBMS_OUTPUT.PUT_LINE('9. Pointage par badge : ok.');
 END;
 /
 

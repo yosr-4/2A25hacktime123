@@ -40,6 +40,7 @@ SOURCES += \
     participant.cpp \
     participantalerte.cpp \
     participantui.cpp \
+    pointage.cpp \
     rapportemploye.cpp \
     smtp.cpp \
     statsemploye.cpp \
@@ -61,6 +62,7 @@ HEADERS += \
     participant.h \
     participantalerte.h \
     participantui.h \
+    pointage.h \
     rapportemploye.h \
     smtp.h \
     statsemploye.h \

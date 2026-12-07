@@ -31,6 +31,8 @@ class QLabel;
 class QMenu;
 class QTimer;
 class QSystemTrayIcon;
+class QPushButton;
+class QTableWidget;
 class StatsWidget;
 
 // Module Employés : compétition proche (rappel « aujourd'hui / demain / dans 2 jours »)
@@ -243,6 +245,13 @@ private:
     QList<RappelCompetitionEmp> competitionsProchesEmp() const;
     void verifierRappelsEmp();                                        // rappels Windows (une fois par jour)
     void affecterNouvellesCompetitionsEmp();                          // compétitions créées dans le module Compétitions
+    // scénario Arduino : pointeuse à badge RFID (RC522), onglet « Charge de travail »
+    void preparerPointageEmp();
+    void connecterPointeuseEmp(bool silencieux);
+    void lirePointeuseEmp();                                          // lignes reçues de l'Arduino
+    void traiterBadgeEmp(const QString &badge);                       // début / fin de service
+    void armerAssociationBadgeEmp();                                  // le prochain badge ira à l'employé choisi
+    void rafraichirPointageEmp();
 
     Employe Etmp;                              // objet utilisé pour appeler supprimer()
     QList<Employe> m_employes;                  // employés lus dans la base
@@ -266,6 +275,14 @@ private:
     QSystemTrayIcon *m_trayEmp = nullptr;       // notifications Windows (zone de notification)
     bool m_notifsWindowsEmp = true;             // réglage « Notifications Windows » (QSettings)
     int m_dernierIdCompEmp = 0;                 // plus grand ID_COMPETITION déjà réparti
+    QByteArray m_tamponPointeuseEmp;            // octets reçus, découpés en lignes
+    int m_associationEmp = 0;                   // employé qui recevra le prochain badge (0 = pointage normal)
+    QTimer *m_timerPointeuseEmp = nullptr;      // reconnexion de la carte + durées mises à jour
+    QLabel *m_etatPointeuseEmp = nullptr;
+    QLabel *m_dernierPassageEmp = nullptr;
+    QPushButton *m_boutonPointeuseEmp = nullptr;
+    QPushButton *m_boutonAssocierEmp = nullptr;
+    QTableWidget *m_tablePointageEmp = nullptr;
 };
 
 #endif // HACKTIME_H

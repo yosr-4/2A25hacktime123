@@ -4,6 +4,7 @@
 #include "competition.h"
 #include "employe.h"
 #include "statsemploye.h"
+#include "pointage.h"
 #include "notification.h"
 #include "rapportemploye.h"
 #include "smtp.h"
@@ -2519,6 +2520,7 @@ void HackTime::initEmploye()
     preparerOngletListeEmp();
     preparerOngletStatistiquesEmp();
     preparerOngletChargeEmp();
+    preparerPointageEmp();
     preparerOngletAffectationEmp();
     preparerCarteDetailsEmp();
     preparerCarteFormulaireEmp();
@@ -2716,6 +2718,12 @@ void HackTime::preparerOngletChargeEmp()
     enTete->setSectionResizeMode(5, QHeaderView::Stretch);
     tableauSoupleEmp(ui->tableCharge, QList<QPair<int, int> >() << qMakePair(4, 175));
 
+    // colonne « Service » : pointage par badge (en service depuis..., temps du jour)
+    ui->tableCharge->setColumnCount(7);
+    ui->tableCharge->setHorizontalHeaderItem(6, new QTableWidgetItem("Service (badge)"));
+    enTete->setSectionResizeMode(6, QHeaderView::Fixed);
+    enTete->resizeSection(6, 230);
+
     connect(ui->boutonCorrigerCharge, &QPushButton::clicked, this, &HackTime::corrigerAlertesEmp);
 }
 
@@ -2841,6 +2849,7 @@ void HackTime::rafraichirToutEmp()
     rafraichirListeEmp();
     rafraichirStatistiquesEmp();
     rafraichirChargeEmp();
+    rafraichirPointageEmp();
     rafraichirAffectationEmp();
     rafraichirDetailsEmp();
 }
@@ -3031,6 +3040,7 @@ void HackTime::rafraichirChargeEmp()
         ordre << qMakePair(Employe::charge(m_employes.at(i).getId(), m_competitionsEmp), i);
     std::sort(ordre.begin(), ordre.end(), chargePlusForteEmp);
 
+    const QMap<int, QDateTime> enService = Pointage::enService();
     ui->tableCharge->clearContents();
     ui->tableCharge->setRowCount(ordre.size());
     QFont gras = ui->tableCharge->font();
@@ -3077,6 +3087,22 @@ void HackTime::rafraichirChargeEmp()
         if (resume.isEmpty())
             competitions->setForeground(QColor("#65708b"));
         ui->tableCharge->setItem(ligne, 5, competitions);
+
+        // service du jour (pointage par badge)
+        const qint64 jour = Pointage::secondesAujourdhui(e.getId());
+        const QString total = jour > 0 ? QString("  ·  %1 h %2 aujourd'hui").arg(jour / 3600)
+                                             .arg((jour % 3600) / 60, 2, 10, QChar('0'))
+                                       : QString();
+        ui->tableCharge->setItem(ligne, 6, new QTableWidgetItem);
+        if (enService.contains(e.getId())) {
+            QLabel *p = pastilleEmp("En service depuis " + enService.value(e.getId()).toString("HH:mm"), "vert");
+            p->setToolTip("Début du service : " + enService.value(e.getId()).toString("dd/MM/yyyy HH:mm") + total);
+            ui->tableCharge->setCellWidget(ligne, 6, dansCelluleEmp(p));
+        } else {
+            QTableWidgetItem *hors = celluleEmp("Hors service" + total);
+            hors->setForeground(QColor("#65708b"));
+            ui->tableCharge->setItem(ligne, 6, hors);
+        }
     }
 }
 
@@ -3634,6 +3660,254 @@ void HackTime::affecterNouvellesCompetitionsEmp()
     m_rapportVisibleEmp = false;
     rafraichirToutEmp();
     signalerNouvellesAlertesEmp(avant);
+}
+
+// =====================================================================
+//  SCÉNARIO ARDUINO DU MODULE EMPLOYÉS : pointeuse à badge RFID
+//  Arduino Uno + lecteur RC522, sur la MÊME carte que la borne LCD du module
+//  Compétitions (arduino/borne_competitions/borne_competitions.ino) : on utilise
+//  la même liaison série (arduinoComp) ; la borne n'y lit rien, seul ce module lit.
+//  Arduino -> Qt : "BADGE:0A 1B 2C 3D" (un badge passé sur le lecteur)
+//  1er passage : début du service (INSERT dans POINTAGE)
+//  2e passage  : fin du service   (UPDATE de FIN)
+//  Qt -> Arduino : "B|ligne1|ligne2" : message du badge affiché 4 s sur l'écran LCD
+//                  (ex. "B|DEBUT 08:12|YOSR YOSR"), puis la borne reprend son affichage
+// =====================================================================
+void HackTime::preparerPointageEmp()
+{
+    QFrame *carte = new QFrame(ui->ongletCharge);
+    carte->setProperty("carte", true);
+    QVBoxLayout *l = new QVBoxLayout(carte);
+    l->setContentsMargins(18, 16, 18, 16);
+    l->setSpacing(10);
+
+    QHBoxLayout *entete = new QHBoxLayout;
+    QLabel *titre = new QLabel("💳  Pointage par badge (Arduino + RFID)");
+    titre->setProperty("texte", "h2");
+    entete->addWidget(titre);
+    entete->addStretch();
+    m_etatPointeuseEmp = new QLabel;
+    entete->addWidget(m_etatPointeuseEmp);
+    l->addLayout(entete);
+
+    // boutons sur leur propre ligne : l'onglet ne s'élargit pas au-delà de la fenêtre
+    QHBoxLayout *actions = new QHBoxLayout;
+    m_boutonPointeuseEmp = new QPushButton("🔌  Connecter la pointeuse");
+    m_boutonPointeuseEmp->setProperty("variante", "contour");
+    m_boutonPointeuseEmp->setCursor(Qt::PointingHandCursor);
+    actions->addWidget(m_boutonPointeuseEmp);
+    m_boutonAssocierEmp = new QPushButton("🔗  Associer le badge à l'employé sélectionné");
+    m_boutonAssocierEmp->setProperty("variante", "primaire");
+    m_boutonAssocierEmp->setCursor(Qt::PointingHandCursor);
+    m_boutonAssocierEmp->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_boutonAssocierEmp->setMinimumWidth(260);
+    actions->addWidget(m_boutonAssocierEmp, 1);
+    l->addLayout(actions);
+
+    QLabel *aide = new QLabel("L'employé passe son badge sur le lecteur : le 1er passage commence son service, "
+                              "le 2e le termine. Pour donner le badge à un employé, sélectionnez-le dans la liste, "
+                              "cliquez sur « Associer le badge » puis passez le badge.");
+    aide->setProperty("texte", "discret");
+    aide->setWordWrap(true);
+    l->addWidget(aide);
+
+    m_dernierPassageEmp = new QLabel("Dernier passage : aucun");
+    m_dernierPassageEmp->setStyleSheet("background:#f3f6fc;border:1px solid #e1e7f2;border-radius:9px;padding:8px 12px;");
+    m_dernierPassageEmp->setWordWrap(true);
+    l->addWidget(m_dernierPassageEmp);
+
+    m_tablePointageEmp = new QTableWidget(0, 6);
+    m_tablePointageEmp->setHorizontalHeaderLabels(QStringList() << "Employé" << "Badge" << "Début du service"
+                                                  << "Fin du service" << "Durée" << "État");
+    m_tablePointageEmp->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_tablePointageEmp->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_tablePointageEmp->verticalHeader()->setVisible(false);
+    m_tablePointageEmp->verticalHeader()->setDefaultSectionSize(40);
+    m_tablePointageEmp->setShowGrid(false);
+    m_tablePointageEmp->setMinimumHeight(240);
+    QHeaderView *enTete = m_tablePointageEmp->horizontalHeader();
+    enTete->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    enTete->setSectionResizeMode(QHeaderView::Stretch);
+    enTete->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    enTete->setSectionResizeMode(5, QHeaderView::Fixed);
+    enTete->resizeSection(5, 150);
+    l->addWidget(m_tablePointageEmp);
+
+    ui->dispositionCharge->addWidget(carte, 1);
+
+    connect(m_boutonPointeuseEmp, &QPushButton::clicked, this, [this]() { connecterPointeuseEmp(false); });
+    connect(m_boutonAssocierEmp, &QPushButton::clicked, this, &HackTime::armerAssociationBadgeEmp);
+    connect(arduinoComp.getserial(), &QSerialPort::readyRead, this, &HackTime::lirePointeuseEmp);
+
+    // toutes les 5 s : carte rebranchée ? durées des services en cours mises à jour
+    m_timerPointeuseEmp = new QTimer(this);
+    connect(m_timerPointeuseEmp, &QTimer::timeout, this, [this]() {
+        if (!arduinoComp.estConnecte())
+            connecterPointeuseEmp(true);
+        if (ui->stackedHackTime->currentWidget() == ui->pageEmployes)
+            rafraichirPointageEmp();
+    });
+    m_timerPointeuseEmp->start(5000);
+}
+
+// Ouvre la liaison série commune (borne LCD + lecteur de badge) si le module
+// Compétitions ne l'a pas déjà ouverte, puis affiche son état.
+void HackTime::connecterPointeuseEmp(bool silencieux)
+{
+    if (!arduinoComp.estConnecte()) {
+        const int r = arduinoComp.connect_arduino();
+        if (r == 0) {
+            m_tamponPointeuseEmp.clear();
+            if (!silencieux || ui->stackedHackTime->currentWidget() == ui->pageEmployes)
+                messageEmp("Pointeuse connectée sur " + arduinoComp.getarduino_port_name());
+        } else if (!silencieux) {
+#ifdef SANS_SERIALPORT
+            messageEmp("Module Qt Serial Port absent : installez-le avec Qt Maintenance Tool.", true);
+#else
+            messageEmp(r == -1 ? "Aucune carte Arduino branchée (vérifiez le câble USB)."
+                               : "Port de l'Arduino occupé : fermez le moniteur série de l'Arduino IDE.", true);
+#endif
+        }
+    }
+    if (!m_etatPointeuseEmp)
+        return;
+    const bool ok = arduinoComp.estConnecte();
+    m_etatPointeuseEmp->setText(ok ? "Connectée (" + arduinoComp.getarduino_port_name() + ")" : "Non connectée");
+    m_etatPointeuseEmp->setStyleSheet(stylePastilleEmp(ok ? "vert" : "gris"));
+    m_boutonPointeuseEmp->setVisible(!ok);
+}
+
+// message affiché 4 s sur l'écran LCD de la borne (sans accents, comme la borne)
+static QByteArray messageLcdEmp(const QString &ligne1, const QString &ligne2)
+{
+    return QString("B|%1|%2\n").arg(texteLcd(ligne1), texteLcd(ligne2)).toLatin1();
+}
+
+void HackTime::lirePointeuseEmp()
+{
+    m_tamponPointeuseEmp += arduinoComp.read_from_arduino();
+    int fin;
+    while ((fin = m_tamponPointeuseEmp.indexOf('\n')) >= 0) {
+        const QString ligne = QString::fromLatin1(m_tamponPointeuseEmp.left(fin)).trimmed();
+        m_tamponPointeuseEmp.remove(0, fin + 1);
+        if (ligne.startsWith("BADGE:"))
+            traiterBadgeEmp(ligne.mid(6));
+        else if (ligne == "ERREUR_RC522")
+            messageEmp("Lecteur RC522 non détecté : vérifiez les câbles (3.3V, SDA=10, RST=9).", true);
+    }
+}
+
+void HackTime::armerAssociationBadgeEmp()
+{
+    if (m_associationEmp != 0) {                 // second clic : annulation
+        m_associationEmp = 0;
+        rafraichirPointageEmp();
+        return;
+    }
+    const Employe *e = employeParId(m_selectionEmp);
+    if (!e) {
+        messageEmp("Sélectionnez d'abord un employé dans la liste.", true);
+        return;
+    }
+    if (!arduinoComp.estConnecte())
+        connecterPointeuseEmp(false);
+    m_associationEmp = e->getId();
+    rafraichirPointageEmp();
+    messageEmp("Passez le badge sur le lecteur pour l'associer à " + e->nomComplet() + ".");
+}
+
+void HackTime::traiterBadgeEmp(const QString &badge)
+{
+    const QString uid = Pointage::normaliser(badge);
+    if (uid.isEmpty())
+        return;
+    const QString heure = QDateTime::currentDateTime().toString("HH:mm:ss");
+
+    // 1) association du badge à l'employé choisi
+    if (m_associationEmp != 0) {
+        const Employe *e = employeParId(m_associationEmp);
+        const QString nom = e ? e->nomComplet() : Employe::codeDepuisId(m_associationEmp);
+        QString erreur;
+        const bool ok = Pointage::associer(m_associationEmp, uid, &erreur);
+        m_associationEmp = 0;
+        arduinoComp.write_to_arduino(ok ? messageLcdEmp("BADGE ASSOCIE", nom)
+                                        : messageLcdEmp("ERREUR", "BADGE NON ASSOCIE"));
+        if (ok) {
+            m_dernierPassageEmp->setText(QString("🔗  <b>%1</b> — badge <b>%2</b> associé à <b>%3</b>")
+                                             .arg(heure, uid, nom.toHtmlEscaped()));
+            notifierEmp("POINTAGE", QString("Badge %1 associé à %2").arg(uid, nom));
+        } else {
+            messageEmp("Le badge n'a pas pu être associé : " + erreur, true);
+        }
+        rafraichirToutEmp();
+        return;
+    }
+
+    // 2) pointage : début ou fin du service
+    const Pointage::Resultat r = Pointage::scanner(uid);
+    if (!r.ok) {
+        arduinoComp.write_to_arduino(messageLcdEmp("BADGE INCONNU", uid));
+        m_dernierPassageEmp->setText(QString("⛔  <b>%1</b> — badge <b>%2</b> inconnu : sélectionnez un employé "
+                                             "puis « Associer le badge ».").arg(heure, uid));
+        notificationWindowsEmp("💳  Badge inconnu", "Badge " + uid + " : " + r.erreur, true);
+        rafraichirPointageEmp();
+        return;
+    }
+    arduinoComp.write_to_arduino(r.debutService
+                                     ? messageLcdEmp("DEBUT " + r.debut.toString("HH:mm"), r.employe)
+                                     : messageLcdEmp("FIN " + r.fin.toString("HH:mm"), r.employe));
+    QString message;
+    if (r.debutService) {
+        message = QString("%1 a commencé son service à %2").arg(r.employe, r.debut.toString("HH:mm"));
+    } else {
+        Pointage p;
+        p.debut = r.debut;
+        p.fin = r.fin;
+        message = QString("%1 a terminé son service à %2 (durée %3)")
+                      .arg(r.employe, r.fin.toString("HH:mm"), p.duree());
+    }
+    m_dernierPassageEmp->setText(QString("%1  <b>%2</b> — %3")
+                                     .arg(r.debutService ? "🟢" : "🔴", heure, message.toHtmlEscaped()));
+    notifierEmp("POINTAGE", message);
+    rafraichirToutEmp();
+}
+
+void HackTime::rafraichirPointageEmp()
+{
+    if (!m_tablePointageEmp)
+        return;
+    connecterPointeuseEmp(true);
+
+    // bouton d'association : rappelle l'employé choisi
+    if (m_associationEmp != 0) {
+        const Employe *e = employeParId(m_associationEmp);
+        m_boutonAssocierEmp->setText("⏳  Passez le badge pour " + (e ? e->nomComplet() : QString()) + "  (annuler)");
+    } else {
+        const Employe *e = employeParId(m_selectionEmp);
+        const QString badge = e ? Pointage::badgeDe(e->getId()) : QString();
+        m_boutonAssocierEmp->setText(e ? QString("🔗  Associer le badge à %1%2").arg(e->nomComplet(),
+                                             badge.isEmpty() ? QString() : "  (badge " + badge + ")")
+                                       : QString("🔗  Associer le badge à l'employé sélectionné"));
+    }
+
+    const QList<Pointage> liste = Pointage::derniers(50);
+    m_tablePointageEmp->clearContents();
+    m_tablePointageEmp->setRowCount(liste.size());
+    QFont gras = m_tablePointageEmp->font();
+    gras.setBold(true);
+    for (int i = 0; i < liste.size(); ++i) {
+        const Pointage &p = liste.at(i);
+        QTableWidgetItem *nom = celluleEmp(p.employe);
+        nom->setFont(gras);
+        m_tablePointageEmp->setItem(i, 0, nom);
+        m_tablePointageEmp->setItem(i, 1, celluleEmp(p.badge.isEmpty() ? QString("—") : p.badge));
+        m_tablePointageEmp->setItem(i, 2, celluleEmp(p.debut.toString("dd/MM/yyyy  HH:mm:ss")));
+        m_tablePointageEmp->setItem(i, 3, celluleEmp(p.enCours() ? QString("—") : p.fin.toString("dd/MM/yyyy  HH:mm:ss")));
+        m_tablePointageEmp->setItem(i, 4, celluleEmp(p.duree()));
+        m_tablePointageEmp->setItem(i, 5, new QTableWidgetItem);
+        m_tablePointageEmp->setCellWidget(i, 5, dansCelluleEmp(pastilleEmp(p.enCours() ? "En service" : "Terminé",
+                                                                           p.enCours() ? "vert" : "gris")));
+    }
 }
 
 void HackTime::ajouterEmployesDemo()

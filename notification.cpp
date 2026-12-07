@@ -26,6 +26,8 @@ QString Notification::icone() const
         return "🎯";
     if (action == "MOT_DE_PASSE")
         return "🔑";
+    if (action == "POINTAGE")
+        return "💳";
     return "🔔";
 }
 
