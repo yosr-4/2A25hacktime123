@@ -1,33 +1,30 @@
 /* =====================================================================
    HackTime - Scénario Arduino du module « Gestion des compétitions »
-   « Borne de la compétition en cours »  (LCD 16x2 classique, 16 broches, sans bouton)
+   « Borne de la compétition en cours »  (LCD Keypad Shield 1602, sans fil)
 
    L'application Qt lit le planning dans la base Oracle (table PLANNING)
    et envoie un écran toutes les 5 secondes. L'Arduino lit la ligne reçue
    sur le port série et l'affiche :
      ligne 1 = nom de la compétition en cours    ex. AI FOR GOODD
-     ligne 2 = planning d'un jour                ex. JOUR 1 CODING SALLE B1 9H-17H
-               5 s plus tard                     ex. JOUR 2 PITCH SALLE AMPHI 3 10H-18H
+     ligne 2 = planning d'un jour                ex. JOUR 1 LANCEMENT SALLE AMPHI 1 9H-17H
+               5 s plus tard                     ex. JOUR 2 CODING SALLE B1 9H-17H
    Une ligne de plus de 16 caractères défile de droite à gauche.
 
    Message reçu de Qt (une ligne terminée par '\n') :
      C|ligne1|ligne2      afficher deux lignes
 
-   Câblage (LCD 16x2 sans module I2C, mode 4 bits) :
-     1 VSS -> GND          2 VDD -> 5V          3 V0 -> GND par une résistance ~1 kohm
-                                                     (ou milieu d'un potentiomètre 10 kohm)
-     4 RS  -> D12          5 RW  -> GND         6 E  -> D11
-     7..10 D0..D3 : non branchées
-     11 D4 -> D5           12 D5 -> D4          13 D6 -> D3          14 D7 -> D2
-     15 A  -> 5V par une résistance 220 ohm     16 K  -> GND
+   Matériel : Arduino Uno + LCD Keypad Shield 1602 enfiché dessus (aucun fil).
+   Le shield relie l'écran aux broches : RS -> 8, E -> 9, D4..D7 -> 4..7,
+   rétroéclairage -> 10 (laissé tel quel), boutons -> A0 (non utilisés).
+   Contraste : petite vis du potentiomètre bleu sur le shield.
    Bibliothèque : « LiquidCrystal » (déjà incluse dans Arduino IDE).
    ===================================================================== */
 #include <LiquidCrystal.h>
 
-LiquidCrystal lcd(12, 11, 5, 4, 3, 2);   // RS, E, D4, D5, D6, D7
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);   // RS, E, D4, D5, D6, D7 (LCD Keypad Shield)
 
 const int LARGEUR = 16;
-const int PAUSE = 3;                  // pas d'attente au début et à la fin du défilement
+const int PAUSE = 3;                  // attente au début et à la fin du défilement
 const unsigned long VITESSE = 180;    // ms entre deux décalages (une ligne défile en moins de 5 s)
 
 String recu;                          // message en cours de réception
