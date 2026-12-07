@@ -17,6 +17,8 @@
 #include <QSystemTrayIcon>
 #include "arduino.h"
 #include "participantui.h"
+#include "atelierassistant.h"
+#include "atelierui.h"
 
 #include <QAction>
 #include <QDate>
@@ -2359,6 +2361,12 @@ void HackTime::initParticipant()
 
 void HackTime::initAtelier()
 {
+    // Gestion des ateliers : CRUD de la page (atelierui.cpp) + assistant IA (atelierassistant.cpp).
+    // Les deux modules appartiennent à la fenêtre (parent Qt) : rien à libérer.
+    auto *crud = new ModuleAtelier(ui, this);
+    auto *assistant = new ModuleAtelierIA(ui, this);
+    connect(assistant, &ModuleAtelierIA::ateliersModifies, crud, &ModuleAtelier::recharger);
+    connect(assistant, &ModuleAtelierIA::formulairePreRempli, crud, &ModuleAtelier::formulairePreRempli);
 }
 
 // =====================================================================
