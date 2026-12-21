@@ -1,0 +1,52 @@
+#ifndef POINTAGE_H
+#define POINTAGE_H
+
+#include <QDateTime>
+#include <QList>
+#include <QMap>
+#include <QString>
+
+// Module Employés : pointage par badge RFID (scénario Arduino).
+//  EMPLOYE.BADGE : UID du badge associé à l'employé (un badge = un employé)
+//  POINTAGE (ID_POINTAGE, #ID_EMPLOYE, DEBUT, FIN) : une ligne par service ;
+//  FIN vide = l'employé est en service.
+//  1er passage du badge : début du service ; 2e passage : fin du service.
+class Pointage
+{
+public:
+    int id = 0;
+    int idEmploye = 0;
+    QString employe;        // « Prénom Nom »
+    QString badge;
+    QDateTime debut;
+    QDateTime fin;          // invalide tant que le service n'est pas terminé
+
+    bool enCours() const { return !fin.isValid(); }
+    qint64 secondes() const;          // durée (jusqu'à maintenant si en cours)
+    QString duree() const;            // « 2 h 05 min »
+
+    // résultat d'un passage de badge
+    struct Resultat {
+        bool ok = false;
+        bool debutService = false;    // true : début ; false : fin
+        int idEmploye = 0;
+        QString employe;
+        QDateTime debut, fin;
+        QString erreur;
+    };
+    static Resultat scanner(const QString &badge);
+
+    static QString normaliser(const QString &badge);          // « 0a 1b » -> « 0A:1B »
+    static int employeDuBadge(const QString &badge);          // 0 = badge inconnu
+    static QString badgeDe(int idEmploye);
+    static QMap<int, QString> badges();                       // ID_EMPLOYE -> badge
+    // associe le badge à l'employé (le badge est retiré à l'employé qui l'avait)
+    static bool associer(int idEmploye, const QString &badge, QString *erreur = nullptr);
+    static bool retirerBadge(int idEmploye);
+
+    static QList<Pointage> derniers(int nombre = 50);        // services en cours d'abord
+    static QMap<int, QDateTime> enService();                  // ID_EMPLOYE -> début du service en cours
+    static qint64 secondesAujourdhui(int idEmploye);          // temps de service du jour
+};
+
+#endif // POINTAGE_H

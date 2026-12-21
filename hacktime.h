@@ -30,7 +30,22 @@
 class QLabel;
 class QMenu;
 class QTimer;
+class QSystemTrayIcon;
+class QPushButton;
+class QTableWidget;
+class QComboBox;
+class QTimeEdit;
+class QLineEdit;
+class QVBoxLayout;
 class StatsWidget;
+
+// Module Employés : compétition proche (rappel « aujourd'hui / demain / dans 2 jours »)
+struct RappelCompetitionEmp
+{
+    CompetitionGeree competition;
+    int jours;       // 0, 1 ou 2 jours avant le début
+    QString role;    // « responsable », « jury » ou « administration »
+};
 
 class QPainter;
 class QPropertyAnimation;
@@ -190,6 +205,7 @@ private:
     QPixmap fondLogin, fondLoginAjuste;
     QPropertyAnimation *clignotementLoginComp = nullptr;
     // scénario Arduino (borne : nom de la compétition en cours + planning de chaque jour, toutes les 5 s)
+    void remplirJurysComp(const QVariant &choisi);   // liste déroulante des jurys (employés Jury)
     void initArduinoComp();
     void envoyerArduinoComp();                 // (re)démarre l'affichage de la borne
     void ecranSuivantArduinoComp();            // jour suivant (appelé toutes les 5 secondes)
@@ -197,8 +213,35 @@ private:
     Arduino arduinoComp;
     QTimer *minuterieArduinoComp = nullptr;    // change l'écran toutes les 5 secondes
     int indexArduinoComp = 0;                  // compétition affichée (parmi celles en cours)
-    int jourArduinoComp = 0;                   // jour du planning affiché
+    int jourArduinoComp = 0;                   // étape du planning affichée sur la borne
     QPointer<QWidget> zoneCourbesStatsComp;  // zone du graphique dans l'onglet Statistiques
+
+    // MÉTIER : onglet « Planning » : programme de chaque jour de chaque compétition (table PLANNING)
+    //   activité 2 h, pause café, activité 2 h, déjeuner, activité 2 h, pause café, activité 3 h
+    void preparerPlanningComp();
+    void remplirChoixPlanningComp();            // liste des compétitions
+    void remplirJoursPlanningComp();            // liste des jours de la compétition choisie
+    void afficherPlanningComp();                // frise du jour (lue dans Oracle) + formulaire
+    void remplirFormulaireJourComp(const QVector<EtapePlanning> &etapes);
+    QVector<EtapePlanning> journeeFormulaireComp() const;   // les 7 étapes calculées du formulaire
+    void majHeuresJourComp();                   // recalcule les heures affichées
+    void enregistrerJourneeComp();              // enregistre le jour (remplace ses étapes)
+    void effacerJourneeComp();                  // supprime le planning du jour
+    void exporterPlanningPdfComp();             // affiche PDF du planning du jour
+    int idPlanningComp() const;
+    int nbJoursPlanningComp() const;
+    QWidget *ongletPlanningComp = nullptr;
+    QComboBox *planCompetitionComp = nullptr, *planJourComp = nullptr;
+    QTimeEdit *planDebutJourComp = nullptr, *planFinSaisieComp = nullptr;   // début et fin de la journée
+    QComboBox *planActComp[4] = {};                                   // les 4 activités du jour
+    QLabel *planSalleInfoComp = nullptr;      // salle de la compétition (choisie dans la liste)
+    QString sallePlanningComp() const;        // salle de la compétition choisie dans l'onglet
+    QComboBox *planDureePauseComp[3] = {};                            // durée des 3 pauses
+    QLabel *planHeureActComp[4] = {}, *planHeurePauseComp[3] = {};
+    QLabel *planFinJourComp = nullptr, *planResumeComp = nullptr;
+    QVBoxLayout *planListeComp = nullptr;
+    QPushButton *planEnregistrerComp = nullptr, *planEffacerComp = nullptr;
+    QVector<EtapePlanning> planEtapesComp;      // étapes du jour affiché
 
     // ----- MODULE EMPLOYE
     void preparerBarreHauteEmp();
@@ -227,6 +270,21 @@ private:
     QString auteurEmp() const;                                        // login du compte connecté
     QWidget *panneauNotificationsEmp(const QList<Alerte> &alertes, int nonLues);   // contenu de la cloche
     QString descriptionFiltresEmp() const;                            // filtres rappelés dans les exports
+    void preparerNotificationsWindowsEmp();                           // icône dans la barre des tâches
+    void notificationWindowsEmp(const QString &titre, const QString &message, bool alerte = false);
+    void afficherFenetreEmp();                                        // ramène HackTime au premier plan
+    // compétitions qui commencent dans 0, 1 ou 2 jours et qui concernent le compte connecté
+    QList<RappelCompetitionEmp> competitionsProchesEmp() const;
+    void verifierRappelsEmp();                                        // rappels Windows (une fois par jour)
+    void affecterNouvellesCompetitionsEmp();                          // compétitions créées dans le module Compétitions
+    // scénario Arduino : pointeuse à badge RFID (RC522), onglet « Charge de travail »
+    void preparerPointageEmp();
+    void connecterPointeuseEmp(bool silencieux);
+    void lirePointeuseEmp();                                          // lignes reçues de l'Arduino
+    void traiterBadgeEmp(const QString &badge);                       // début / fin de service
+    void armerAssociationBadgeEmp();                                  // le prochain badge ira à l'employé choisi
+    void retirerBadgeEmp();                                           // l'employé choisi n'a plus de badge
+    void rafraichirPointageEmp();
 
     Employe Etmp;                              // objet utilisé pour appeler supprimer()
     QList<Employe> m_employes;                  // employés lus dans la base
@@ -247,6 +305,19 @@ private:
     StatsWidget *m_statsEmp = nullptr;          // graphique de l'onglet Statistiques
     QTimer *m_timerNotifEmp = nullptr;          // vérifie les nouvelles notifications
     int m_dernierIdNotifEmp = 0;                // dernière notification déjà signalée
+    QSystemTrayIcon *m_trayEmp = nullptr;       // notifications Windows (zone de notification)
+    bool m_notifsWindowsEmp = true;             // réglage « Notifications Windows » (QSettings)
+    int m_dernierIdCompEmp = 0;                 // plus grand ID_COMPETITION déjà réparti
+    QByteArray m_tamponPointeuseEmp;            // octets reçus, découpés en lignes
+    int m_associationEmp = 0;                   // employé qui recevra le prochain badge (0 = pointage normal)
+    QTimer *m_timerPointeuseEmp = nullptr;      // reconnexion de la carte + durées mises à jour
+    QLabel *m_etatPointeuseEmp = nullptr;
+    QLabel *m_dernierPassageEmp = nullptr;
+    QPushButton *m_boutonPointeuseEmp = nullptr;
+    QPushButton *m_boutonAssocierEmp = nullptr;
+    QPushButton *m_boutonRetirerBadgeEmp = nullptr;
+    QComboBox *m_choixBadgeEmp = nullptr;       // employé qui recevra le prochain badge
+    QTableWidget *m_tablePointageEmp = nullptr;
 };
 
 #endif // HACKTIME_H

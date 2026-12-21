@@ -10,26 +10,22 @@ Composants : écran LCD 16x2 (16 broches) seulement. Pas de bouton, pas de buzze
   envoie le résultat, et l'Arduino le lit et l'affiche.
 
 2. FONCTIONNEMENT
-  - Ligne 1 du LCD : nom de la compétition en cours.
-  - Ligne 2 : planning d'un jour ; elle change toutes les 5 secondes.
-        AI FOR GOODD
-        JOUR 1 LANCEMENT SALLE AMPHI 1 9H-17H
-    5 secondes plus tard :
-        AI FOR GOODD
-        JOUR 2 CODING SALLE B1 9H-17H
-    ... et ainsi de suite pour tous les jours, puis on recommence au jour 1.
-  - Une ligne de plus de 16 caractères défile de droite à gauche.
-  - Compétition en cours = statut « En cours » ou date du jour entre la date
-    de début et la date de fin. Plusieurs en cours : l'une après l'autre.
-    Aucune en cours : la borne affiche la prochaine compétition.
-  - Compétition sans planning : « PAS DE PLANNING ».
+  - Ligne 1 du LCD : nom de la compétition en cours + sa salle (table COMPETITION).
+        AI FOR GOODD - SALLE AMPHI 1
+  - Ligne 2 : tout le planning du jour (table PLANNING, saisi dans l'onglet « Planning »),
+    qui défile en continu :
+        JOUR 1 : 9H OUVERTURE > 11H PAUSE CAFE > 11H15 WORKSHOP > 13H15 DEJEUNER > ... > FIN 19H30
+    L'étape en cours est marquée « (EN COURS) ».
+  - Compétition du jour : la borne montre le jour d'aujourd'hui. Sinon : chaque jour de la
+    compétition l'un après l'autre. Chaque écran reste le temps que la ligne 2 défile une fois.
+  - Plusieurs compétitions en cours : l'une après l'autre. Aucune : la prochaine compétition.
   - Personne connecté à l'application : « HACKTIME / EN ATTENTE... ».
 
 3. COMMUNICATION ARDUINO - QT - ORACLE
   Arduino ne parle pas directement à Oracle :
    1. Arduino <-> Qt : port série USB, 9600 bauds (classe Arduino).
-   2. Toutes les 5 secondes (QTimer), Qt fait la requête dans Oracle
-      (classe métier, Competition::planning) :
+   2. À chaque écran (QTimer), Qt fait les requêtes dans Oracle
+      (classe métier : Competition::lister pour le nom et la salle, Competition::planning) :
         SELECT JOUR, HEURE_DEBUT, HEURE_FIN, ACTIVITE, SALLE FROM PLANNING
         WHERE ID_COMPETITION = :id ORDER BY JOUR, HEURE_DEBUT
    3. Qt envoie le jour suivant à Arduino :
@@ -93,3 +89,11 @@ Composants : écran LCD 16x2 (16 broches) seulement. Pas de bouton, pas de buzze
                                    Competition::creerPlanningParDefaut() (INSERT)
   hacktime.cpp (zone COMPETITION)  initArduinoComp, envoyerArduinoComp, ecranSuivantArduinoComp
   planning_competition.sql         création de la table PLANNING + planning type
+
+CARTE COMMUNE (une seule Arduino Uno pour deux modules)
+  Programme à téléverser : arduino/borne_et_pointeuse/borne_et_pointeuse.ino
+  - « C|ligne1|ligne2 » : borne des compétitions (nom + salle / planning du jour qui défile)
+  - « B|ligne1|ligne2 » : réponse de la pointeuse à badge RFID (module Employés), affichée 4 s,
+    puis la borne reprend son écran de compétition.
+  - « BADGE:xx xx xx xx » : envoyé par l'Arduino à Qt quand un badge passe sur le lecteur RC522.
+  Le programme borne_competitions.ino (LCD seul) reste disponible pour tester sans le lecteur RFID.

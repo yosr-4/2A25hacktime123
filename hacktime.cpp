@@ -4,6 +4,7 @@
 #include "competition.h"
 #include "employe.h"
 #include "statsemploye.h"
+#include "pointage.h"
 #include "notification.h"
 #include "rapportemploye.h"
 #include "smtp.h"
@@ -13,12 +14,17 @@
 #include <QFontMetrics>
 #include <QTableView>
 #include <QWidgetAction>
+#include <QSettings>
+#include <QSystemTrayIcon>
 #include "arduino.h"
 #include "participantui.h"
+#include "atelierassistant.h"
+#include "atelierui.h"
 
 #include <QAction>
 #include <QDate>
 #include <QDebug>
+#include <QStandardItemModel>
 #include <QEvent>
 #include <QGuiApplication>
 #include <QIcon>
@@ -28,6 +34,7 @@
 #include <QStackedWidget>
 // module Employés
 #include <QActionGroup>
+#include <QAbstractItemView>
 #include <QComboBox>
 #include <QFile>
 #include <QFileDialog>
@@ -80,6 +87,10 @@
 #include <QPointer>
 #include <QScrollArea>
 #include <QTime>
+#include <QGridLayout>
+#include <QFormLayout>
+#include <QLineEdit>
+#include <QTimeEdit>
 
 // =====================================================================
 // === CONSTRUCTEUR & DESTRUCTEUR ======================================
@@ -537,8 +548,37 @@ bool HackTime::filtreEvenementsComp(QObject *obj, QEvent *ev)
 }
 
 // ----- Mise en place de la page Compétitions (page 1)
+// ----- liste déroulante des jurys : les employés « Jury » du module Employés (table EMPLOYE)
+void HackTime::remplirJurysComp(const QVariant &choisi)
+{
+    QSignalBlocker bloque(ui->aJury);
+    ui->aJury->clear();
+    const auto jurys = Competition::listerJurys();
+    for (const auto &j : jurys)
+        ui->aJury->addItem(j.second, j.first);              // texte = nom, donnée = ID_EMPLOYE
+    if (jurys.isEmpty()) {
+        // aucun employé Jury : on l'indique dans la liste (ligne non sélectionnable)
+        ui->aJury->addItem("Aucun jury : ajoutez un employé « Jury » dans Employés", 0);
+        if (auto *m = qobject_cast<QStandardItemModel *>(ui->aJury->model()))
+            m->item(0)->setEnabled(false);
+    }
+    ui->aJury->setCurrentIndex(ui->aJury->findData(choisi));
+    if (ui->aJury->currentData().toInt() <= 0) ui->aJury->setCurrentIndex(-1);   // « Choisir un jury »
+}
+
 void HackTime::preparerFenetreComp()
 {
+    // champ Description en blanc, comme les autres champs du formulaire
+    ui->aDescription->setStyleSheet(
+        "QPlainTextEdit { background:#FFFFFF; color:#1F2937; border:1px solid #D6DEEB;"
+        " border-radius:8px; padding:6px; }"
+        "QPlainTextEdit:focus { border:1px solid #2563EB; }");
+    QPalette palDescription = ui->aDescription->palette();
+    palDescription.setColor(QPalette::Base, Qt::white);
+    palDescription.setColor(QPalette::Text, QColor("#1F2937"));
+    palDescription.setColor(QPalette::PlaceholderText, QColor("#9CA3AF"));
+    ui->aDescription->setPalette(palDescription);
+
     ui->SWCompet->setCurrentIndex(0);
     ui->adminComp->setCursor(Qt::PointingHandCursor);
     ui->adminComp->installEventFilter(this);
@@ -629,6 +669,7 @@ void HackTime::preparerFenetreComp()
         "QScrollArea, QWidget#contenuStatsComp { background:transparent; }"
         "QFrame#carteStat { background:#FFFFFF; border:1px solid #DCE5F0; border-radius:12px; }"
         "QProgressBar { background:#EDF2F9; border:0; border-radius:5px; }");
+    preparerPlanningComp();   // MÉTIER : onglet « Planning » (planning détaillé de chaque compétition)
     connect(ui->btnReports, &QPushButton::clicked, this, &HackTime::ouvrirStatistiquesComp);
     connect(ui->btnExportPdfComp, &QPushButton::clicked, this, &HackTime::exporterPdfComp);
     connect(ui->btnExportExcelComp, &QPushButton::clicked, this, &HackTime::exporterExcelComp);
@@ -638,11 +679,7 @@ void HackTime::preparerFenetreComp()
     connect(ui->stackedHackTime, &QStackedWidget::currentChanged, this, [this]() {
         if (ui->stackedHackTime->currentWidget() != ui->pageCompetitions || roleComp.isEmpty()) return;
         const QVariant choisi = ui->aJury->currentData();
-        QSignalBlocker bloque(ui->aJury);
-        ui->aJury->clear();
-        for (const auto &j : Competition::listerJurys())
-            ui->aJury->addItem(j.second, j.first);          // texte = nom, donnée = ID_EMPLOYE
-        ui->aJury->setCurrentIndex(ui->aJury->findData(choisi));
+        remplirJurysComp(choisi);
     });
 
     on_btnClearComp_clicked();
@@ -654,11 +691,7 @@ void HackTime::afficherComp()
     // liste déroulante « Jury » : les employés de rôle JURY (table EMPLOYE)
     {
         const QVariant choisi = ui->aJury->currentData();
-        QSignalBlocker bloque(ui->aJury);
-        ui->aJury->clear();
-        for (const auto &j : Competition::listerJurys())
-            ui->aJury->addItem(j.second, j.first);          // texte = nom, donnée = ID_EMPLOYE
-        ui->aJury->setCurrentIndex(ui->aJury->findData(choisi));
+        remplirJurysComp(choisi);
     }
 
     listeComp = Competition::lister();
@@ -851,7 +884,8 @@ QWidget *HackTime::creerActionsComp(int id)
     suppr->setVisible(peutSupprimerComp());   // seul l'administrateur supprime
     connect(voir, &QPushButton::clicked, this, [this, id]() {
         idSelectionneComp = id;
-        afficherDetailsComp();
+        afficherDetailsComp();   // la carte « Détails » à côté de la liste se remplit
+        ui->rightScrollComp->ensureWidgetVisible(ui->cardDetailsComp);
     });
     connect(modif, &QPushButton::clicked, this, [this, id]() { chargerFormulaireComp(id); });
     connect(suppr, &QPushButton::clicked, this, [this, id]() { supprimerComp(id); });
@@ -873,6 +907,8 @@ Competition HackTime::lireFormulaireComp() const
                   ui->aMode->currentText());
     c.setId(idEnModificationComp);
     c.setIdJury(ui->aJury->currentData().toInt());   // colonne ID_JURY dans Oracle
+    // colonne SALLE dans Oracle (pas de salle pour une compétition en ligne)
+    c.setSalle(ui->aMode->currentText() == "En ligne" ? QString() : ui->aSalleComp->currentText().simplified());
     if (c.getIdJury() > 0) c.setNomJury(ui->aJury->currentText());   // pour l'affiche
     return c;
 }
@@ -898,6 +934,8 @@ void HackTime::on_btnSaveComp_clicked()
                                   + Competition::derniereErreur());
         return;
     }
+
+    if (!ajout) Competition::changerSallePlanning(c.getId(), c.getSalle());   // le planning suit la salle
 
     // informations de l'interface (pas dans la table COMPETITION)
     QStringList noms;
@@ -960,7 +998,7 @@ void HackTime::chargerFormulaireComp(int id)
     ui->aMode->setCurrentText(c.getMode());
     ui->aMax->setValue(c.getNbMaxMembres());
     ui->aStatut->setCurrentText(c.getStatut());
-    ui->aSalleComp->setCurrentText(x.value(0));
+    ui->aSalleComp->setCurrentText(c.getSalle().isEmpty() ? x.value(0) : c.getSalle());
     // jury : l'employé ID_JURY lu dans Oracle
     ui->aJury->setCurrentIndex(ui->aJury->findData(c.getIdJury()));
     ui->aDescription->setPlainText(x.value(2));
@@ -1054,16 +1092,24 @@ void HackTime::afficherDetailsComp()
     ui->dFin->setText(fr.toString(c.getDateFin(), "d MMMM yyyy"));
     ui->dMode->setText(modeIcon(c.getMode()) + "  " + c.getMode());
     ui->dMax->setText(QString::number(c.getNbMaxMembres()));
-    ui->dSalleComp->setText(c.getMode() == "En ligne" ? QString("En ligne (pas de salle)") : ouTiret(x.value(0)));
+    ui->dSalleComp->setText(c.getMode() == "En ligne" ? QString("En ligne (pas de salle)")
+                                                      : ouTiret(c.getSalle().isEmpty() ? x.value(0) : c.getSalle()));
     ui->dJury->setText(ouTiret(c.getNomJury()));
     ui->dDescription->setText(ouTiret(x.value(2)));
     ui->dSponsors->setText(ouTiret(x.value(3)));
+
 }
 
 void HackTime::on_btnDetailsComp_clicked()
 {
     const int i = indexDeComp(idSelectionneComp);
     if (i < 0) return;
+    if (planCompetitionComp) {   // ouvre l'onglet « Planning » sur cette compétition
+        const int k = planCompetitionComp->findData(idSelectionneComp);
+        if (k >= 0) planCompetitionComp->setCurrentIndex(k);
+        ui->ongletsComp->setCurrentWidget(ongletPlanningComp);
+        return;
+    }
     const Competition &c = listeComp.at(i);
     const QStringList x = infosComp.value(c.getId(), VIDE);
     QMessageBox::information(this, c.getNom(),
@@ -1072,7 +1118,8 @@ void HackTime::on_btnDetailsComp_clicked()
                      c.getDateFin().toString("dd/MM/yyyy"), c.getMode())
                 .arg(c.getNbMaxMembres()).arg(c.getStatut())
             + QString("\nSalle : %1\nJury : %2\nSponsors : %3\n\n%4")
-                  .arg(ouTiret(x.value(0)), ouTiret(c.getNomJury()), ouTiret(x.value(3)), x.value(2)));
+                  .arg(ouTiret(c.getSalle().isEmpty() ? x.value(0) : c.getSalle()), ouTiret(c.getNomJury()),
+                       ouTiret(x.value(3)), x.value(2)));
 }
 
 void HackTime::mettreAJourStatistiquesComp()
@@ -1118,6 +1165,7 @@ void HackTime::mettreAJourStatistiquesComp()
     ui->statsChartComp->setText(QString());
     ui->statsChartComp->update();
     remplirOngletStatsComp();   // l'onglet « Statistiques » suit les données
+    remplirChoixPlanningComp(); // l'onglet « Planning » suit aussi (compétitions ajoutées / supprimées)
     envoyerArduinoComp();       // la borne Arduino suit aussi
 
     const int faites = parStatut.value("En cours") + parStatut.value("Terminée");
@@ -1369,7 +1417,7 @@ void HackTime::exporterExcelComp()
         lignes.append({c.getNom(), c.getTheme(),
                        c.getDateDebut().toString("dd/MM/yyyy"), c.getDateFin().toString("dd/MM/yyyy"),
                        c.getMode(), QString::number(c.getNbMaxMembres()), c.getStatut(),
-                       x.value(0), c.getNomJury(), x.value(3), x.value(2)});
+                       c.getSalle().isEmpty() ? x.value(0) : c.getSalle(), c.getNomJury(), x.value(3), x.value(2)});
     }
     const QList<int> colonnesNombres = {5};                          // Membres max
     const QList<int> largeurs = {34, 24, 13, 13, 13, 13, 13, 18, 34, 34, 60};
@@ -1586,6 +1634,10 @@ void HackTime::ouvrirCalendrierComp()
     infoJour->setStyleSheet("color:#1665E8; font-size:13px; font-weight:600;");
     QListWidget *liste = new QListWidget(droite);
     liste->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    liste->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);   // tout visible, sans défiler à gauche/droite
+    liste->setResizeMode(QListView::Adjust);
+    liste->setWordWrap(true);
+    droite->setMinimumWidth(400);
     liste->setSelectionMode(QAbstractItemView::NoSelection);
     QLabel *aide = new QLabel("Clic : aller à la date  ·  Double-clic : afficher dans les détails", droite);
     aide->setStyleSheet("color:#94A3B8; font-size:11px;");
@@ -1613,12 +1665,14 @@ void HackTime::ouvrirCalendrierComp()
         QLabel *ico = new QLabel(themeIcon(c.getTheme()));
         ico->setStyleSheet("font-size:22px; border:0; background:transparent;");
         QLabel *texte = new QLabel(QString("<b style='font-size:14px'>%1</b><br>"
-                                           "<span style='color:#64748B'>%2 → %3  ·  %4</span>")
+                                           "<span style='color:#64748B'>%2 → %3<br>%4</span>")
                                        .arg(c.getNom().toHtmlEscaped(),
                                             fr.toString(c.getDateDebut(), "d MMM yyyy"),
                                             fr.toString(c.getDateFin(), "d MMM yyyy"),
                                             c.getTheme().toHtmlEscaped()));
         texte->setStyleSheet("border:0; background:transparent;");
+        texte->setWordWrap(true);   // un nom long passe à la ligne au lieu d'élargir la liste
+        texte->setMinimumWidth(10);
         QLabel *badge = new QLabel(c.getStatut());
         badge->setStyleSheet(QString("background:%1; color:%2; border:0; border-radius:10px; padding:3px 10px;"
                                      "font-size:11px; font-weight:700;")
@@ -1627,7 +1681,7 @@ void HackTime::ouvrirCalendrierComp()
         lc->addWidget(texte, 1);
         lc->addWidget(badge, 0, Qt::AlignTop);
         carte->setProperty("couleurStatut", statutFg(c.getStatut()));
-        it->setSizeHint(carte->sizeHint() + QSize(0, 6));
+        it->setSizeHint(QSize(10, carte->sizeHint().height() + 14));   // largeur : celle de la liste
         liste->setItemWidget(it, carte);
         cartes << carte;
     }
@@ -1988,7 +2042,8 @@ void HackTime::dessinerAfficheComp(QPainter &p, const Competition &c)
     p.drawText(blocDates.adjusted(0, 28, 0, -6), Qt::AlignCenter, dates);
 
     // quatre cartes d'information
-    const QString lieu = c.getMode() == "En ligne" ? QString("En ligne") : (x.value(0).isEmpty() ? QString("À préciser") : x.value(0));
+    const QString salleC = c.getSalle().isEmpty() ? x.value(0) : c.getSalle();
+    const QString lieu = c.getMode() == "En ligne" ? QString("En ligne") : (salleC.isEmpty() ? QString("À préciser") : salleC);
     const QList<QPair<QString, QString>> infos = {
         {"MODE", c.getMode()},
         {"LIEU", lieu},
@@ -2180,16 +2235,14 @@ void HackTime::remplirOngletStatsComp()
     zone->setWidget(contenu);   // l'ancien contenu est supprimé par la QScrollArea
 }
 
-// ----- SCÉNARIO ARDUINO : borne de la compétition en cours (LCD 16x2, sans bouton)
-//  ligne 1 = nom de la compétition en cours
-//  ligne 2 = planning d'un jour, change toutes les 5 secondes :
-//      "JOUR 1 CODING SALLE B1 9H-17H"  ->  "JOUR 2 PITCH SALLE AMPHI 3 10H-18H"  -> ...
-//  Chaque écran vient d'une requête Oracle (classe métier) :
-//      SELECT JOUR, HEURE_DEBUT, HEURE_FIN, ACTIVITE, SALLE FROM PLANNING WHERE ID_COMPETITION = :id
-//  Qt -> Arduino : "C|ligne1|ligne2" ; l'Arduino lit la ligne et l'affiche
-//  (une ligne de plus de 16 caractères défile sur l'écran).
-//  Compétition en cours = statut « En cours » ou date du jour entre la date de début et de fin.
-//  S'il n'y en a pas : la prochaine compétition. S'il y en a plusieurs : l'une après l'autre.
+// ----- SCÉNARIO ARDUINO : borne de la compétition en cours (Arduino Uno + LCD Keypad Shield 16x2)
+//  ligne 1 = nom de la compétition + sa salle           ex. « AI FOR GOODD - SALLE AMPHI 1 »
+//  ligne 2 = tout le planning d'un jour, qui défile    ex. « JOUR 1 : 9H OUVERTURE > 11H PAUSE CAFE > ... »
+//  Chaque écran vient de requêtes Oracle (classe métier) : COMPETITION (nom, salle) et PLANNING.
+//  Qt -> Arduino : "C|ligne1|ligne2" ; l'Arduino lit la ligne et l'affiche, en faisant défiler
+//  les lignes de plus de 16 caractères.
+//  Compétition en cours = statut « En cours » ou date du jour entre la date de début et de fin
+//  (on montre alors le jour d'aujourd'hui) ; s'il n'y en a pas : la prochaine compétition.
 static const int DELAI_BORNE_MS = 5000;
 
 void HackTime::initArduinoComp()
@@ -2209,12 +2262,12 @@ void HackTime::initArduinoComp()
 }
 
 // texte pour l'écran LCD : majuscules, sans accents (le LCD n'a pas les lettres accentuées)
-static QString texteLcd(const QString &t)
+static QString texteLcd(const QString &t, int max = 40)
 {
     QString s = t.toUpper().normalized(QString::NormalizationForm_D);
     s.remove(QRegularExpression("[^\\x20-\\x7E]"));
     s.remove('|');                       // '|' sépare les deux lignes dans le message
-    return s.simplified().left(40);
+    return s.simplified().left(max);
 }
 
 // "09:00" -> "9H", "09:30" -> "9H30"
@@ -2247,7 +2300,8 @@ static QVector<Competition> competitionsBorne(const QVector<Competition> &toutes
 
 void HackTime::ecrireLcdComp(const QString &ligne1, const QString &ligne2)
 {
-    const QString message = QString("C|%1|%2").arg(texteLcd(ligne1), texteLcd(ligne2));
+    // ligne 1 : nom + salle (défile si > 16 caractères) ; ligne 2 : le planning du jour (défile)
+    const QString message = QString("C|%1|%2").arg(texteLcd(ligne1, 60), texteLcd(ligne2, 220));
     qDebug().noquote() << "Borne LCD" << (arduinoComp.estConnecte() ? "(envoyé) :" : "(carte absente) :") << message;
     if (arduinoComp.estConnecte())
         arduinoComp.write_to_arduino((message + "\n").toLatin1());
@@ -2260,10 +2314,16 @@ void HackTime::envoyerArduinoComp()
     if (!minuterieArduinoComp) return;
     jourArduinoComp = 0;
     ecranSuivantArduinoComp();
-    minuterieArduinoComp->start();       // relance le compte des 5 secondes
+    minuterieArduinoComp->start();       // relance le compte (durée = temps du défilement)
 }
 
-// un écran : lit le planning dans Oracle et envoie le jour suivant à l'Arduino
+// un écran = UN JOUR d'une compétition :
+//   ligne 1 : « NOM - SALLE AMPHI 1 »
+//   ligne 2 : tout le planning du jour, qui défile sur l'écran :
+//     « JOUR 1 : 9H OUVERTURE > 11H PAUSE CAFE > 11H15 WORKSHOP > ... > FIN 19H30 »
+//   (l'étape en cours est marquée « (EN COURS) »).
+// Compétition du jour : on affiche le jour d'aujourd'hui ; sinon chaque jour l'un après l'autre.
+// L'écran reste affiché le temps que la ligne 2 défile une fois en entier.
 void HackTime::ecranSuivantArduinoComp()
 {
     if (roleComp.isEmpty()) {            // personne n'est connecté au module
@@ -2277,27 +2337,682 @@ void HackTime::ecranSuivantArduinoComp()
     }
     indexArduinoComp = (indexArduinoComp % aAfficher.size() + aAfficher.size()) % aAfficher.size();
 
-    // requête Oracle (classe métier) : le planning de chaque jour de la compétition
-    QVector<EtapePlanning> jours = Competition::planning(aAfficher.at(indexArduinoComp).getId());
-
-    // tous les jours ont été affichés : compétition en cours suivante (ou la même s'il n'y en a qu'une)
-    if (jourArduinoComp > 0 && jourArduinoComp >= jours.size()) {
+    // jours à montrer pour une compétition (requête Oracle : table PLANNING)
+    auto joursBorne = [](const Competition &c, QMap<int, QVector<EtapePlanning>> &parJour) {
+        parJour.clear();
+        for (const EtapePlanning &e : Competition::planning(c.getId())) parJour[e.jour].append(e);
+        const QDate auj = QDate::currentDate();
+        if (c.getDateDebut() <= auj && auj <= c.getDateFin())
+            return QList<int>{int(c.getDateDebut().daysTo(auj)) + 1};   // seulement aujourd'hui
+        QList<int> jours;
+        const int nb = qMax(1, int(c.getDateDebut().daysTo(c.getDateFin())) + 1);
+        for (int j = 1; j <= nb; ++j) jours << j;
+        return jours;
+    };
+    QMap<int, QVector<EtapePlanning>> parJour;
+    QList<int> jours = joursBorne(aAfficher.at(indexArduinoComp), parJour);
+    if (jourArduinoComp >= jours.size()) {        // tous les jours affichés : compétition suivante
         indexArduinoComp = (indexArduinoComp + 1) % aAfficher.size();
         jourArduinoComp = 0;
-        jours = Competition::planning(aAfficher.at(indexArduinoComp).getId());
+        jours = joursBorne(aAfficher.at(indexArduinoComp), parJour);
     }
     const Competition c = aAfficher.at(indexArduinoComp);
+    const int jour = jours.value(jourArduinoComp, 1);
+    const QVector<EtapePlanning> etapes = parJour.value(jour);
 
-    if (jours.isEmpty()) {
-        ecrireLcdComp(c.getNom(), "PAS DE PLANNING");
-        jourArduinoComp = 1;             // au prochain écran : compétition suivante
+    // ligne 1 : nom + salle de la compétition
+    const QString salleC = c.getMode() == "En ligne" ? QString("EN LIGNE")
+                         : (!c.getSalle().isEmpty() ? c.getSalle()
+                                                    : infosComp.value(c.getId(), VIDE).value(0));
+    const QString ligne1 = c.getNom() + (salleC.isEmpty() ? QString() : " - SALLE " + salleC);
+
+    // ligne 2 : le planning du jour en une seule ligne
+    const QString maintenant = QTime::currentTime().toString("HH:mm");
+    const bool aujourdhui = c.getDateDebut().addDays(jour - 1) == QDate::currentDate();
+    QStringList morceaux;
+    for (const EtapePlanning &e : etapes) {
+        QString m = heureCourte(e.heureDebut) + " " + e.activite;
+        if (aujourdhui && e.heureDebut <= maintenant && maintenant < e.heureFin) m += " (EN COURS)";
+        morceaux << m;
+    }
+    const QString ligne2 = QString("JOUR %1 : ").arg(jour)
+                           + (etapes.isEmpty() ? QString("PAS DE PLANNING")
+                                               : morceaux.join(" > ") + " > FIN " + heureCourte(etapes.last().heureFin));
+    ecrireLcdComp(ligne1, ligne2);
+    ++jourArduinoComp;
+
+    // durée d'affichage : le temps que la ligne 2 défile une fois (250 ms par caractère, comme l'Arduino)
+    if (minuterieArduinoComp)
+        minuterieArduinoComp->setInterval(qMax(DELAI_BORNE_MS, int(texteLcd(ligne2, 220).size() + 6) * 250 + 1500));
+}
+
+// ----- MÉTIER : onglet « Planning » — planning détaillé de chaque compétition
+//  On choisit la compétition et le jour, puis les 4 activités et leurs salles, la durée
+//  et le lieu des 3 pauses. La journée suit toujours le même rythme :
+//    activité 2 h -> pause café -> activité 2 h -> déjeuner -> activité 2 h -> pause café
+//    -> activité 3 h -> fin de la journée
+//  Les heures sont calculées automatiquement. Enregistrer = les 7 étapes du jour sont
+//  écrites dans la table PLANNING (classe métier Competition). La borne Arduino les affiche.
+
+// apparence d'un type d'activité : emoji, libellé, couleur
+struct TypeEtapeComp { const char *emoji; const char *libelle; const char *couleur; };
+static TypeEtapeComp typeEtapeComp(const QString &type)
+{
+    if (type == "ATELIER")   return {"🛠️", "Atelier", "#7C3AED"};
+    if (type == "FORMATION") return {"🎓", "Formation", "#0EA5E9"};
+    if (type == "PAUSE")     return {"☕", "Pause", "#F59E0B"};
+    if (type == "REPAS")     return {"🍽️", "Repas", "#10B981"};
+    if (type == "CEREMONIE") return {"🎤", "Cérémonie", "#FF6B00"};
+    return {"💻", "Travail", "#1665E8"};
+}
+
+// durée lisible : 90 -> "1 h 30", 15 -> "15 min"
+static QString dureeComp(int minutes)
+{
+    if (minutes < 60) return QString("%1 min").arg(minutes);
+    return minutes % 60 ? QString("%1 h %2").arg(minutes / 60).arg(minutes % 60, 2, 10, QChar('0'))
+                        : QString("%1 h").arg(minutes / 60);
+}
+
+int HackTime::idPlanningComp() const
+{
+    return planCompetitionComp ? planCompetitionComp->currentData().toInt() : 0;
+}
+
+// salle de la compétition choisie : colonne SALLE (sinon l'ancienne salle du fichier), « EN LIGNE » si en ligne
+QString HackTime::sallePlanningComp() const
+{
+    const int id = idPlanningComp();
+    for (const Competition &c : listeComp)
+        if (c.getId() == id) {
+            if (c.getMode() == "En ligne") return "EN LIGNE";
+            const QString s = c.getSalle().isEmpty() ? infosComp.value(id, VIDE).value(0) : c.getSalle();
+            return s.simplified().toUpper();
+        }
+    return QString();
+}
+
+int HackTime::nbJoursPlanningComp() const
+{
+    const int id = idPlanningComp();
+    for (const Competition &c : listeComp)
+        if (c.getId() == id)
+            return qBound(1, int(c.getDateDebut().daysTo(c.getDateFin())) + 1, 60);
+    return 1;
+}
+
+void HackTime::preparerPlanningComp()
+{
+    // carte « Détails » : seulement les informations (pas de bouton) ; pas de carte « Actions rapides »
+    ui->btnDetailsComp->hide();
+    ui->cardActionsComp->hide();
+
+    ongletPlanningComp = new QWidget;
+    ongletPlanningComp->setObjectName("ongletPlanningComp");
+    QVBoxLayout *v = new QVBoxLayout(ongletPlanningComp);
+    v->setContentsMargins(0, 12, 0, 0);
+    v->setSpacing(12);
+
+    // ---- 1. choix de la compétition et du jour
+    QHBoxLayout *barre = new QHBoxLayout;
+    barre->setSpacing(10);
+    planCompetitionComp = new QComboBox;
+    planCompetitionComp->setMinimumWidth(220);
+    planJourComp = new QComboBox;
+    planJourComp->setMinimumWidth(170);
+    QLabel *lc = new QLabel("Compétition");
+    QLabel *lj = new QLabel("Jour");
+    for (QLabel *l : {lc, lj}) l->setStyleSheet("color:#475569; font-weight:bold;");
+    QPushButton *btnAffiche = new QPushButton("🖨️  Affiche du jour");
+    btnAffiche->setToolTip("Affiche PDF du planning du jour, à imprimer ou à partager");
+    btnAffiche->setCursor(Qt::PointingHandCursor);
+    btnAffiche->setStyleSheet("QPushButton { background:#FFFFFF; color:#1a5ae8; border:1px solid #1a5ae8;"
+                              " border-radius:8px; padding:7px 12px; font-weight:bold; }"
+                              "QPushButton:hover { background:#EEF4FF; }");
+    barre->addWidget(lc);
+    barre->addWidget(planCompetitionComp);
+    barre->addSpacing(6);
+    barre->addWidget(lj);
+    barre->addWidget(planJourComp);
+    barre->addStretch();
+    barre->addWidget(btnAffiche);
+    v->addLayout(barre);
+
+    QHBoxLayout *corps = new QHBoxLayout;
+    corps->setSpacing(14);
+
+    // ---- 2. à gauche : le formulaire du jour (activités, pauses, salles)
+    QFrame *carte = new QFrame;
+    carte->setObjectName("carteStat");
+    QVBoxLayout *lf = new QVBoxLayout(carte);
+    lf->setContentsMargins(18, 14, 18, 16);
+    lf->setSpacing(10);
+    QLabel *titre = new QLabel("Programme du jour");
+    titre->setStyleSheet("font-size:16px; font-weight:800;");
+    lf->addWidget(titre);
+
+    QHBoxLayout *ligneDebut = new QHBoxLayout;
+    QLabel *ld = new QLabel("La journée commence à");
+    QLabel *lfin = new QLabel("et finit à");
+    for (QLabel *l : {ld, lfin}) l->setStyleSheet("color:#475569; font-weight:bold;");
+    planDebutJourComp = new QTimeEdit(QTime(9, 0));
+    planDebutJourComp->setTimeRange(QTime(6, 0), QTime(14, 0));
+    planFinSaisieComp = new QTimeEdit(QTime(19, 30));
+    planFinSaisieComp->setTimeRange(QTime(12, 0), QTime(23, 55));
+    for (QTimeEdit *t : {planDebutJourComp, planFinSaisieComp}) t->setDisplayFormat("HH:mm");
+    ligneDebut->addWidget(ld);
+    ligneDebut->addWidget(planDebutJourComp);
+    ligneDebut->addSpacing(8);
+    ligneDebut->addWidget(lfin);
+    ligneDebut->addWidget(planFinSaisieComp);
+    ligneDebut->addStretch();
+    lf->addLayout(ligneDebut);
+
+    // la salle vient de la compétition (champ Salle de la liste des compétitions)
+    planSalleInfoComp = new QLabel;
+    planSalleInfoComp->setStyleSheet("background:#EEF4FF; color:#1E3A8A; border-radius:8px; padding:7px 10px;");
+    lf->addWidget(planSalleInfoComp);
+
+    // grille : heure | activité ou pause | salle
+    QGridLayout *g = new QGridLayout;
+    g->setHorizontalSpacing(10);
+    g->setVerticalSpacing(8);
+    g->setColumnStretch(1, 1);
+    QLabel *t0 = new QLabel("Horaire"), *t1 = new QLabel("Activité / pause");
+    for (QLabel *t : {t0, t1}) t->setStyleSheet("color:#94A3B8; font-size:12px; font-weight:bold;");
+    g->addWidget(t0, 0, 0);
+    g->addWidget(t1, 0, 1);
+
+    const QStringList activites = {"OUVERTURE", "WORK", "WORKSHOP", "FORMATION", "MENTORAT", "ICEBREAKER",
+                                   "TESTS", "PITCH", "DELIBERATION", "REMISE DES PRIX"};
+    auto heure = [](bool pause) {
+        QLabel *h = new QLabel;
+        h->setFixedWidth(96);
+        h->setStyleSheet(pause ? "color:#B45309; font-weight:bold;" : "color:#0F172A; font-weight:bold;");
+        return h;
+    };
+    auto liste = [](const QStringList &items, int largeur) {
+        QComboBox *c = new QComboBox;
+        c->setEditable(true);
+        c->addItems(items);
+        c->lineEdit()->setMaxLength(largeur);
+        return c;
+    };
+    const char *nomsPauses[3] = {"☕  Pause café", "🍽️  Déjeuner", "☕  Pause café"};
+    int ligne = 1;
+    for (int i = 0; i < 4; ++i) {
+        planHeureActComp[i] = heure(false);
+        planActComp[i] = liste(activites, 30);
+        g->addWidget(planHeureActComp[i], ligne, 0);
+        g->addWidget(planActComp[i], ligne, 1);
+        ++ligne;
+        if (i == 3) break;
+        // la pause qui suit l'activité i
+        planHeurePauseComp[i] = heure(true);
+        QWidget *pause = new QWidget;
+        QHBoxLayout *hp = new QHBoxLayout(pause);
+        hp->setContentsMargins(0, 0, 0, 0);
+        QLabel *np = new QLabel(QString::fromUtf8(nomsPauses[i]));
+        np->setStyleSheet("color:#B45309; font-weight:bold;");
+        planDureePauseComp[i] = new QComboBox;
+        for (int m : {10, 15, 20, 30, 45, 60, 90})
+            planDureePauseComp[i]->addItem(dureeComp(m), m);
+        planDureePauseComp[i]->setCurrentIndex(planDureePauseComp[i]->findData(i == 1 ? 60 : 15));
+        hp->addWidget(np);
+        hp->addStretch();
+        QLabel *ldur = new QLabel("durée");
+        ldur->setStyleSheet("color:#B45309;");
+        hp->addWidget(ldur);
+        hp->addWidget(planDureePauseComp[i]);
+        QFrame *fond = new QFrame;   // bande claire pour repérer les pauses
+        fond->setStyleSheet("background:#FFF7ED; border-radius:8px;");
+        g->addWidget(fond, ligne, 0, 1, 2);
+        g->addWidget(planHeurePauseComp[i], ligne, 0);
+        g->addWidget(pause, ligne, 1);
+        ++ligne;
+    }
+    lf->addLayout(g);
+
+    planFinJourComp = new QLabel;
+    planFinJourComp->setStyleSheet("color:#475569; font-weight:bold; padding-top:4px;");
+    lf->addWidget(planFinJourComp);
+
+    QHBoxLayout *boutons = new QHBoxLayout;
+    planEnregistrerComp = new QPushButton("💾  Enregistrer la journée");
+    planEffacerComp = new QPushButton("🗑️  Effacer la journée");
+    planEnregistrerComp->setStyleSheet("QPushButton { background:#1a5ae8; color:white; border:none; border-radius:8px;"
+                                       " padding:9px 14px; font-weight:bold; }"
+                                       "QPushButton:disabled { background:#A7BCEB; }");
+    planEffacerComp->setStyleSheet("QPushButton { background:#FFFFFF; color:#DC2626; border:1px solid #DC2626;"
+                                   " border-radius:8px; padding:9px 14px; font-weight:bold; }"
+                                   "QPushButton:disabled { color:#F0A7A7; border-color:#F0A7A7; }");
+    for (QPushButton *b : {planEnregistrerComp, planEffacerComp}) b->setCursor(Qt::PointingHandCursor);
+    boutons->addWidget(planEnregistrerComp, 1);
+    boutons->addWidget(planEffacerComp);
+    lf->addLayout(boutons);
+    lf->addStretch();
+    corps->addWidget(carte, 3);
+
+    // ---- 3. à droite : la frise du jour enregistré (lu dans Oracle)
+    QFrame *carteFrise = new QFrame;
+    carteFrise->setObjectName("carteStat");
+    QVBoxLayout *lfr = new QVBoxLayout(carteFrise);
+    lfr->setContentsMargins(18, 14, 18, 16);
+    lfr->setSpacing(8);
+    QLabel *titreFrise = new QLabel("Planning enregistré");
+    titreFrise->setStyleSheet("font-size:16px; font-weight:800;");
+    planResumeComp = new QLabel;
+    planResumeComp->setStyleSheet("color:#64748B; font-size:13px;");
+    lfr->addWidget(titreFrise);
+    lfr->addWidget(planResumeComp);
+    QScrollArea *zone = new QScrollArea;
+    zone->setWidgetResizable(true);
+    zone->setFrameShape(QFrame::NoFrame);
+    QWidget *frise = new QWidget;
+    frise->setObjectName("frisePlanningComp");
+    planListeComp = new QVBoxLayout(frise);
+    planListeComp->setContentsMargins(0, 0, 6, 0);
+    planListeComp->setSpacing(6);
+    zone->setWidget(frise);
+    lfr->addWidget(zone, 1);
+    corps->addWidget(carteFrise, 2);
+    v->addLayout(corps, 1);
+
+    ui->ongletsComp->addTab(ongletPlanningComp, "🗓️  Planning");
+    ongletPlanningComp->setStyleSheet(
+        "QWidget#ongletPlanningComp, QWidget#frisePlanningComp { background:transparent; }"
+        "QComboBox, QTimeEdit { background:#FFFFFF; color:#1F2937; border:1px solid #D6DEEB;"
+        " border-radius:8px; padding:5px 8px; min-height:22px; }"
+        "QComboBox:focus, QTimeEdit:focus { border:1px solid #2563EB; }");
+
+    // ---- signaux
+    connect(planCompetitionComp, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this]() { remplirJoursPlanningComp(); });
+    connect(planJourComp, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this]() { afficherPlanningComp(); });
+    connect(planDebutJourComp, &QTimeEdit::timeChanged, this, [this]() { majHeuresJourComp(); });
+    connect(planFinSaisieComp, &QTimeEdit::timeChanged, this, [this]() { majHeuresJourComp(); });
+    for (int i = 0; i < 3; ++i)
+        connect(planDureePauseComp[i], QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this]() { majHeuresJourComp(); });
+    connect(planEnregistrerComp, &QPushButton::clicked, this, &HackTime::enregistrerJourneeComp);
+    connect(planEffacerComp, &QPushButton::clicked, this, &HackTime::effacerJourneeComp);
+    connect(btnAffiche, &QPushButton::clicked, this, &HackTime::exporterPlanningPdfComp);
+    majHeuresJourComp();
+}
+
+// liste des compétitions (la sélection est gardée)
+void HackTime::remplirChoixPlanningComp()
+{
+    if (!planCompetitionComp) return;
+    static bool tablePrete = false;   // une fois : colonnes du planning détaillé dans Oracle
+    if (!tablePrete) tablePrete = Competition::preparerTablePlanning();
+    const int choisi = idPlanningComp() > 0 ? idPlanningComp() : idSelectionneComp;
+    {
+        QSignalBlocker bloque(planCompetitionComp);
+        planCompetitionComp->clear();
+        for (const Competition &c : listeComp)
+            planCompetitionComp->addItem(c.getNom(), c.getId());
+        const int i = planCompetitionComp->findData(choisi);
+        planCompetitionComp->setCurrentIndex(i >= 0 ? i : 0);
+    }
+    remplirJoursPlanningComp();
+}
+
+// jours de la compétition choisie : « Jour 1 — sam. 05/12 » ; aujourd'hui sélectionné s'il en fait partie
+void HackTime::remplirJoursPlanningComp()
+{
+    if (!planJourComp) return;
+    const int id = idPlanningComp();
+    QDate debut;
+    for (const Competition &c : listeComp)
+        if (c.getId() == id) debut = c.getDateDebut();
+    const int ancien = planJourComp->currentData().toInt();
+    {
+        QSignalBlocker bloque(planJourComp);
+        planJourComp->clear();
+        const QLocale fr(QLocale::French);
+        for (int j = 1; j <= nbJoursPlanningComp(); ++j)
+            planJourComp->addItem(QString("Jour %1  —  %2").arg(j).arg(fr.toString(debut.addDays(j - 1), "ddd dd/MM")), j);
+        int jour = ancien;
+        const QDate auj = QDate::currentDate();
+        if (debut.isValid() && auj >= debut && debut.daysTo(auj) < planJourComp->count())
+            jour = int(debut.daysTo(auj)) + 1;
+        const int i = planJourComp->findData(jour);
+        planJourComp->setCurrentIndex(i >= 0 ? i : 0);
+    }
+    afficherPlanningComp();
+}
+
+// les 7 étapes du jour, calculées à partir du formulaire
+QVector<EtapePlanning> HackTime::journeeFormulaireComp() const
+{
+    QStringList activites, salles;
+    QList<int> durees;
+    for (int i = 0; i < 4; ++i) {
+        activites << planActComp[i]->currentText().simplified();
+        salles << sallePlanningComp();   // la salle de la compétition, toute la journée
+    }
+    for (int i = 0; i < 3; ++i) durees << planDureePauseComp[i]->currentData().toInt();
+    return Competition::construireJournee(planJourComp ? planJourComp->currentData().toInt() : 1,
+                                          planDebutJourComp->time().toString("HH:mm"),
+                                          planFinSaisieComp->time().toString("HH:mm"),
+                                          activites, salles, durees);
+}
+
+// recalcule les horaires affichés à côté de chaque activité et pause
+void HackTime::majHeuresJourComp()
+{
+    if (!planDebutJourComp || !planFinSaisieComp || !planHeureActComp[3]) return;
+    const QVector<EtapePlanning> e = journeeFormulaireComp();   // 0,2,4,6 = activités ; 1,3,5 = pauses
+    for (int i = 0; i < 4; ++i)
+        planHeureActComp[i]->setText(e.at(2 * i).heureDebut + " - " + e.at(2 * i).heureFin);
+    for (int i = 0; i < 3; ++i)
+        planHeurePauseComp[i]->setText(e.at(2 * i + 1).heureDebut + " - " + e.at(2 * i + 1).heureFin);
+    int minimum = 9999;   // plus courte activité, pour prévenir si la journée est trop courte
+    for (int i = 0; i < 4; ++i)
+        minimum = qMin(minimum, int(QTime::fromString(e.at(2 * i).heureDebut, "HH:mm")
+                                        .secsTo(QTime::fromString(e.at(2 * i).heureFin, "HH:mm")) / 60));
+    planFinJourComp->setText(minimum < 30 ? "⚠️  Journée trop courte : les activités durent moins de 30 min."
+                                          : "🏁  Fin de la journée : " + e.last().heureFin
+                                                + "   ·   activités de " + dureeComp(minimum) + " à "
+                                                + dureeComp(int(QTime::fromString(e.at(6).heureDebut, "HH:mm")
+                                                                    .secsTo(QTime::fromString(e.at(6).heureFin, "HH:mm")) / 60)));
+    planFinJourComp->setStyleSheet(minimum < 30 ? "color:#DC2626; font-weight:bold; padding-top:4px;"
+                                                : "color:#475569; font-weight:bold; padding-top:4px;");
+}
+
+// met les étapes enregistrées dans le formulaire (ou la journée proposée si le jour est vide)
+void HackTime::remplirFormulaireJourComp(const QVector<EtapePlanning> &etapes)
+{
+    QVector<EtapePlanning> e = etapes;
+    const bool formatJournee = e.size() == 7 && e.at(1).type == "PAUSE" && e.at(3).type == "REPAS"
+                               && e.at(5).type == "PAUSE";
+    if (!formatJournee)   // jour vide ou ancien format : on propose une journée type
+        e = Competition::modeleJournee(planJourComp->currentData().toInt(), nbJoursPlanningComp(),
+                                       sallePlanningComp());
+    // pas de recalcul à chaque champ : une seule mise à jour à la fin
+    planDebutJourComp->blockSignals(true);
+    planFinSaisieComp->blockSignals(true);
+    for (int i = 0; i < 3; ++i) planDureePauseComp[i]->blockSignals(true);
+    planDebutJourComp->setTime(QTime::fromString(e.first().heureDebut, "HH:mm"));
+    planFinSaisieComp->setTime(QTime::fromString(e.last().heureFin, "HH:mm"));
+    for (int i = 0; i < 4; ++i) planActComp[i]->setCurrentText(e.at(2 * i).activite);
+    for (int i = 0; i < 3; ++i) {
+        const EtapePlanning &p = e.at(2 * i + 1);
+        const int minutes = QTime::fromString(p.heureDebut, "HH:mm").secsTo(QTime::fromString(p.heureFin, "HH:mm")) / 60;
+        const int k = planDureePauseComp[i]->findData(minutes);
+        if (k >= 0) planDureePauseComp[i]->setCurrentIndex(k);
+    }
+    planDebutJourComp->blockSignals(false);
+    planFinSaisieComp->blockSignals(false);
+    for (int i = 0; i < 3; ++i) planDureePauseComp[i]->blockSignals(false);
+    majHeuresJourComp();
+}
+
+// frise du jour enregistré (relue dans Oracle) + formulaire
+void HackTime::afficherPlanningComp()
+{
+    if (!planListeComp) return;
+    while (QLayoutItem *it = planListeComp->takeAt(0)) {
+        if (it->widget()) it->widget()->deleteLater();
+        delete it;
+    }
+    planEtapesComp.clear();
+    const int id = idPlanningComp();
+    const int jour = planJourComp->currentData().toInt();
+    if (id > 0)
+        for (const EtapePlanning &e : Competition::planning(id))
+            if (e.jour == jour) planEtapesComp.append(e);
+
+    bool estAujourdhui = false;
+    for (const Competition &c : listeComp)
+        if (c.getId() == id)
+            estAujourdhui = c.getDateDebut().addDays(jour - 1) == QDate::currentDate();
+    const QString maintenant = QTime::currentTime().toString("HH:mm");
+
+    if (planEtapesComp.isEmpty()) {
+        QLabel *vide = new QLabel(id > 0 ? "Pas encore de planning pour ce jour.\n\n"
+                                           "Choisissez les activités à gauche,\npuis « Enregistrer la journée »."
+                                         : "Aucune compétition.");
+        vide->setAlignment(Qt::AlignCenter);
+        vide->setStyleSheet("color:#94A3B8; font-size:13px; padding:30px; border:1px dashed #CBD5E1;"
+                            " border-radius:10px;");
+        planListeComp->addWidget(vide);
+        planResumeComp->setText("");
+    }
+
+    for (const EtapePlanning &e : planEtapesComp) {
+        const TypeEtapeComp ty = typeEtapeComp(e.type);
+        const bool enCours = estAujourdhui && e.heureDebut <= maintenant && maintenant < e.heureFin;
+        QFrame *carte = new QFrame;
+        carte->setStyleSheet(QString("QFrame { background:%1; border:1px solid #E2E8F0;"
+                                     " border-left:4px solid %2; border-radius:8px; }"
+                                     "QLabel { border:none; background:transparent; }")
+                                 .arg(QString(enCours ? "#ECFDF5" : "#FFFFFF"), QString(ty.couleur)));
+        QHBoxLayout *h = new QHBoxLayout(carte);
+        h->setContentsMargins(10, 6, 10, 6);
+        h->setSpacing(10);
+        QLabel *heure = new QLabel(e.heureDebut);
+        heure->setFixedWidth(42);
+        heure->setStyleSheet("font-weight:bold; color:#0F172A;");
+        const bool pause = e.type == "PAUSE" || e.type == "REPAS";
+        QLabel *texte = new QLabel(QString::fromUtf8(ty.emoji) + "  " + (pause ? QString("<i>") : QString("<b>"))
+                                   + e.activite.toHtmlEscaped() + (pause ? QString("</i>") : QString("</b>")));
+        QLabel *fin = new QLabel(enCours ? "● en cours" : "→ " + e.heureFin);
+        fin->setStyleSheet(enCours ? "color:#16A34A; font-weight:bold;" : "color:#94A3B8;");
+        h->addWidget(heure);
+        h->addWidget(texte, 1);
+        h->addWidget(fin);
+        planListeComp->addWidget(carte);
+    }
+    planListeComp->addStretch();
+    if (!planEtapesComp.isEmpty())
+        planResumeComp->setText(QString("%1 → %2   ·   📍 %3").arg(planEtapesComp.first().heureDebut,
+                                                                  planEtapesComp.last().heureFin,
+                                                                  planEtapesComp.first().salle));
+
+    const QString salle = sallePlanningComp();
+    planSalleInfoComp->setText(salle.isEmpty()
+                                   ? "📍  Pas de salle : choisissez-la dans la liste des compétitions (✏️)."
+                                   : "📍  Salle : <b>" + salle.toHtmlEscaped() + "</b>   (fixée dans la compétition)");
+    remplirFormulaireJourComp(planEtapesComp);
+    const bool modif = peutModifierComp() && id > 0;
+    planEnregistrerComp->setEnabled(modif);
+    planEffacerComp->setEnabled(modif && !planEtapesComp.isEmpty());
+}
+
+// 💾 ENREGISTRER LA JOURNÉE : contrôles, puis les étapes du jour sont remplacées par les 7 nouvelles
+void HackTime::enregistrerJourneeComp()
+{
+    const int id = idPlanningComp();
+    if (id <= 0 || !peutModifierComp()) return;
+    for (int i = 0; i < 4; ++i) {
+        if (planActComp[i]->currentText().trimmed().isEmpty()) {
+            QMessageBox::warning(this, "Planning", QString("Choisissez l'activité %1.").arg(i + 1));
+            return;
+        }
+    }
+    if (sallePlanningComp().isEmpty()) {
+        QMessageBox::warning(this, "Planning", "Cette compétition n'a pas de salle.\n"
+                                               "Choisissez-la dans la liste des compétitions (✏️ Modifier).");
         return;
     }
-    const EtapePlanning &j = jours.at(jourArduinoComp);
-    ecrireLcdComp(c.getNom(), QString("JOUR %1 %2 SALLE %3 %4-%5")
-                                  .arg(j.jour).arg(j.activite, j.salle,
-                                                   heureCourte(j.heureDebut), heureCourte(j.heureFin)));
-    ++jourArduinoComp;
+    const QVector<EtapePlanning> journee = journeeFormulaireComp();
+    if (planFinSaisieComp->time() <= planDebutJourComp->time()) {
+        QMessageBox::warning(this, "Planning", "L'heure de fin doit être après l'heure de début.");
+        return;
+    }
+    for (int i = 0; i < 4; ++i)
+        if (QTime::fromString(journee.at(2 * i).heureDebut, "HH:mm")
+                .secsTo(QTime::fromString(journee.at(2 * i).heureFin, "HH:mm")) < 30 * 60) {
+            QMessageBox::warning(this, "Planning", "La journée est trop courte : chaque activité doit durer au moins "
+                                                   "30 minutes. Choisissez une heure de fin plus tard.");
+            return;
+        }
+    for (const EtapePlanning &e : planEtapesComp) Competition::supprimerEtape(e.id);
+    for (const EtapePlanning &e : journee)
+        if (!Competition::ajouterEtape(id, e)) {
+            QMessageBox::critical(this, "Planning", "Enregistrement impossible :\n" + Competition::derniereErreur()
+                                                        + "\n\nAvez-vous exécuté planning_detaille.sql ?");
+            break;
+        }
+    afficherPlanningComp();
+    envoyerArduinoComp();   // la borne affiche le planning à jour
+}
+
+// 🗑️ EFFACER LA JOURNÉE : supprime toutes les étapes du jour
+void HackTime::effacerJourneeComp()
+{
+    if (planEtapesComp.isEmpty() || !peutModifierComp()) return;
+    if (QMessageBox::question(this, "Planning", "Supprimer le planning de ce jour ?") != QMessageBox::Yes) return;
+    for (const EtapePlanning &e : planEtapesComp)
+        if (!Competition::supprimerEtape(e.id)) {
+            QMessageBox::critical(this, "Planning", "Suppression impossible :\n" + Competition::derniereErreur());
+            break;
+        }
+    afficherPlanningComp();
+    envoyerArduinoComp();
+}
+
+// 🖨️ AFFICHE DU JOUR : planning en frise, décoré selon le THÈME de la compétition
+//   (mêmes couleurs, motif et slogan que l'affiche de la compétition : feuilles pour
+//    Environnement, réseau de neurones pour l'IA, immeubles pour Ville intelligente...)
+void HackTime::exporterPlanningPdfComp()
+{
+    const int id = idPlanningComp();
+    const int jour = planJourComp->currentData().toInt();
+    Competition c;
+    for (const Competition &x : listeComp)
+        if (x.getId() == id) c = x;
+    if (id <= 0 || planEtapesComp.isEmpty()) {
+        QMessageBox::information(this, "Affiche du jour", "Enregistrez d'abord le planning de ce jour.");
+        return;
+    }
+    const QString dossier = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + "/HackTime";
+    QDir().mkpath(dossier);
+    QString chemin = QFileDialog::getSaveFileName(
+        this, "Affiche du planning",
+        dossier + QString("/Planning_%1_Jour%2.pdf").arg(c.getNom().simplified().replace(' ', '_')).arg(jour),
+        "Document PDF (*.pdf)");
+    if (chemin.isEmpty()) return;
+    if (!chemin.endsWith(".pdf", Qt::CaseInsensitive)) chemin += ".pdf";
+
+    QPdfWriter pdf(chemin);   // même réglage que les affiches des compétitions
+    pdf.setPageSize(QPageSize(QPageSize::A4));
+    pdf.setPageOrientation(QPageLayout::Portrait);
+    pdf.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout::Millimeter);
+    pdf.setResolution(300);
+    pdf.setTitle("Planning " + c.getNom());
+    pdf.setCreator("HackTime");
+    QPainter p;
+    if (!p.begin(&pdf)) {
+        QMessageBox::warning(this, "Affiche du jour",
+                             "Impossible de créer le fichier. Il est peut-être ouvert : fermez-le et réessayez.");
+        return;
+    }
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setRenderHint(QPainter::TextAntialiasing);
+    p.setWindow(0, 0, 595, 842);
+    auto police = [](int taille, int graisse = QFont::Normal, bool italique = false) {
+        QFont f("Segoe UI");
+        f.setPixelSize(taille);
+        f.setWeight(QFont::Weight(graisse));
+        f.setItalic(italique);
+        return f;
+    };
+
+    // ---- décor du thème : dégradé + motif (feuilles, circuits, immeubles...)
+    const StyleAfficheComp style = styleAfficheComp(c.getTheme());
+    QLinearGradient fond(0, 0, 595, 842);
+    fond.setColorAt(0.0, style.fond1);
+    fond.setColorAt(0.6, style.fond2);
+    fond.setColorAt(1.0, style.fond3);
+    p.fillRect(QRectF(0, 0, 595, 842), fond);
+    dessinerMotifAfficheComp(p, style);
+
+    // ---- en-tête : logo (proportions gardées), thème, titre
+    QImage logo(":/images/logo_hacktime_clair.png");
+    if (!logo.isNull()) {
+        const QSizeF t = QSizeF(logo.size()).scaled(QSizeF(160, 56), Qt::KeepAspectRatio);
+        p.drawImage(QRectF((595 - t.width()) / 2, 26, t.width(), t.height()), logo);
+    }
+    p.setPen(style.bandeau);
+    p.setFont(police(13, QFont::Bold));
+    p.drawText(QRectF(40, 88, 515, 20), Qt::AlignCenter, QString("HACKATHON  ·  %1").arg(c.getTheme().toUpper()));
+    p.setPen(Qt::white);
+    p.setFont(police(40, QFont::Black));
+    p.drawText(QRectF(40, 108, 515, 50), Qt::AlignCenter, "PLANNING");
+    p.setFont(police(22, QFont::Bold));
+    p.drawText(QRectF(40, 156, 515, 30), Qt::AlignCenter, QString("JOUR %1  ·  %2").arg(jour).arg(c.getNom().toUpper()));
+
+    // ---- pastilles : date et salle du jour (couleur d'accent du thème)
+    const QLocale fr(QLocale::French);
+    const QString date = fr.toString(c.getDateDebut().addDays(jour - 1), "dddd dd MMMM yyyy").toUpper();
+    auto pastille = [&](const QRectF &r, const QString &t) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(style.accent);
+        p.drawRoundedRect(r, 12, 12);
+        p.setPen(Qt::white);
+        p.setFont(police(13, QFont::Bold));
+        p.drawText(r, Qt::AlignCenter, t);
+    };
+    pastille(QRectF(70, 198, 270, 28), date);
+    pastille(QRectF(350, 198, 175, 28), "SALLE : " + planEtapesComp.first().salle);
+
+    // ---- carte claire qui porte la frise (lisible sur tous les décors)
+    const QRectF carte(45, 244, 505, 520);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(255, 255, 255, 235));
+    p.drawRoundedRect(carte, 18, 18);
+
+    const int n = int(planEtapesComp.size());
+    const double haut = carte.top() + 22, bas = carte.bottom() - 22;
+    const double pas = qMin(66.0, (bas - haut) / n);
+    const double xLigne = 160;
+    p.setPen(QPen(style.accent, 2.5));
+    p.drawLine(QPointF(xLigne, haut + pas / 2), QPointF(xLigne, haut + pas * (n - 0.5)));
+    for (int i = 0; i < n; ++i) {
+        const EtapePlanning &e = planEtapesComp.at(i);
+        const bool pause = e.type == "PAUSE" || e.type == "REPAS";
+        const double y = haut + pas * i + pas / 2;
+
+        // heure dans une pastille
+        const QRectF pill(68, y - 13, 76, 26);
+        p.setPen(QPen(style.accent, 1.5));
+        p.setBrush(pause ? QColor(255, 255, 255) : style.accent);
+        p.drawRoundedRect(pill, 13, 13);
+        p.setPen(pause ? style.accent : QColor(Qt::white));
+        p.setFont(police(13, QFont::Bold));
+        p.drawText(pill, Qt::AlignCenter, QString(e.heureDebut).replace(':', 'h'));
+
+        // point sur la ligne (couleur du type)
+        p.setPen(QPen(Qt::white, 2));
+        p.setBrush(QColor(typeEtapeComp(e.type).couleur));
+        p.drawEllipse(QPointF(xLigne, y), pause ? 6 : 8, pause ? 6 : 8);
+
+        // activité
+        const QString titre = e.activite.left(1) + e.activite.mid(1).toLower();
+        p.setPen(pause ? QColor("#B45309") : style.fond1);
+        p.setFont(police(pause ? 14 : 17, pause ? QFont::DemiBold : QFont::Black, pause));
+        p.drawText(QRectF(180, y - 20, 350, 22), Qt::AlignLeft | Qt::AlignVCenter,
+                   titre);
+        p.setPen(QColor("#64748B"));
+        p.setFont(police(12));
+        p.drawText(QRectF(180, y + 1, 350, 18), Qt::AlignLeft | Qt::AlignVCenter,
+                   QString(e.heureDebut).replace(':', 'h') + "  →  " + QString(e.heureFin).replace(':', 'h'));
+    }
+
+    // ---- pied de page : slogan du thème
+    QFont slogan = police(14, QFont::DemiBold, true);
+    p.setFont(slogan);
+    p.setPen(QColor(255, 255, 255, 230));
+    p.drawText(QRectF(40, 780, 515, 24), Qt::AlignCenter, style.slogan);
+    p.setPen(style.bandeau);
+    p.setFont(police(12, QFont::Bold));
+    p.drawText(QRectF(40, 804, 515, 20), Qt::AlignCenter, "HACKTIME  ·  " + c.getNom().toUpper());
+    p.end();
+    afficherFichierComp("Affiche du jour", chemin);
 }
 
 // =====================================================================
@@ -2357,6 +3072,12 @@ void HackTime::initParticipant()
 
 void HackTime::initAtelier()
 {
+    // Gestion des ateliers : CRUD de la page (atelierui.cpp) + assistant IA (atelierassistant.cpp).
+    // Les deux modules appartiennent à la fenêtre (parent Qt) : rien à libérer.
+    auto *crud = new ModuleAtelier(ui, this);
+    auto *assistant = new ModuleAtelierIA(ui, this);
+    connect(assistant, &ModuleAtelierIA::ateliersModifies, crud, &ModuleAtelier::recharger);
+    connect(assistant, &ModuleAtelierIA::formulairePreRempli, crud, &ModuleAtelier::formulairePreRempli);
 }
 
 // =====================================================================
@@ -2509,6 +3230,7 @@ void HackTime::initEmploye()
     preparerOngletListeEmp();
     preparerOngletStatistiquesEmp();
     preparerOngletChargeEmp();
+    preparerPointageEmp();
     preparerOngletAffectationEmp();
     preparerCarteDetailsEmp();
     preparerCarteFormulaireEmp();
@@ -2529,11 +3251,21 @@ void HackTime::initEmploye()
     // « Mot de passe oublié ? » de la page de connexion : code envoyé par e-mail (SMTP)
     connect(ui->BForgotCompet, &QPushButton::clicked, this, &HackTime::motDePasseOublieEmp);
 
+    // Notifications Windows : icône HackTime dans la zone de notification
+    preparerNotificationsWindowsEmp();
+
     // Notifications : les nouvelles entrées de la table NOTIFICATION sont vérifiées toutes les 15 s
     m_dernierIdNotifEmp = Notification::dernierId();
     m_timerNotifEmp = new QTimer(this);
     connect(m_timerNotifEmp, &QTimer::timeout, this, &HackTime::verifierNotificationsEmp);
+    connect(m_timerNotifEmp, &QTimer::timeout, this, &HackTime::verifierRappelsEmp);   // compétitions proches
     m_timerNotifEmp->start(15000);
+
+    // Juste après la connexion (on quitte la page de connexion) : rappels des compétitions proches
+    connect(ui->stackedHackTime, &QStackedWidget::currentChanged, this, [this]() {
+        if (ui->stackedHackTime->currentWidget() != ui->pageLogin)
+            QTimer::singleShot(1500, this, &HackTime::verifierRappelsEmp);
+    });
 
     // À l'ouverture de la page Employés : compte connecté affiché et données rechargées
     connect(ui->stackedHackTime, &QStackedWidget::currentChanged, this, [this]() {
@@ -2543,6 +3275,13 @@ void HackTime::initEmploye()
         ui->boutonUtilisateur->setText("👤  " + m_utilisateurEmp + "  ▾");
         rafraichirToutEmp();
     });
+
+    // Lien avec le module Compétitions : une compétition ajoutée par le bouton « Enregistrer »
+    // de la page Compétitions est confiée à l'employé le moins chargé (table GERER).
+    // (ce signal est traité après on_btnSaveComp_clicked, donc après l'INSERT)
+    for (const CompetitionGeree &c : CompetitionGeree::toutes())
+        m_dernierIdCompEmp = qMax(m_dernierIdCompEmp, c.id);
+    connect(ui->btnSaveComp, &QPushButton::clicked, this, &HackTime::affecterNouvellesCompetitionsEmp);
 
     m_employes = Employe::tous();
     if (!m_employes.isEmpty())
@@ -2562,6 +3301,16 @@ void HackTime::preparerBarreHauteEmp()
     QMenu *menu = new QMenu(this);
     QAction *historique = menu->addAction("📋  Historique des notifications");
     connect(historique, &QAction::triggered, this, &HackTime::afficherHistoriqueEmp);
+    // notifications Windows : réglage mémorisé d'un lancement à l'autre
+    m_notifsWindowsEmp = QSettings("HackTime", "Employes").value("notificationsWindows", true).toBool();
+    QAction *notifsWindows = menu->addAction("🖥️  Notifications Windows");
+    notifsWindows->setCheckable(true);
+    notifsWindows->setChecked(m_notifsWindowsEmp);
+    connect(notifsWindows, &QAction::toggled, this, [this](bool active) {
+        m_notifsWindowsEmp = active;
+        QSettings("HackTime", "Employes").setValue("notificationsWindows", active);
+        messageEmp(active ? "Notifications Windows activées." : "Notifications Windows désactivées.");
+    });
     menu->addSeparator();
     QAction *demo = menu->addAction("Ajouter des employés de démonstration");
     connect(demo, &QAction::triggered, this, &HackTime::ajouterEmployesDemo);
@@ -2608,9 +3357,9 @@ void HackTime::preparerOngletListeEmp()
     enTete->setSectionsClickable(true);
     enTete->setSortIndicatorShown(true);
 
-    // PDF : fiche personnelle de l'employé sélectionné (pas toute la liste)
-    ui->boutonPdf->setText("Fiche PDF");
-    ui->boutonPdf->setToolTip("Fiche PDF de l'employé sélectionné : uniquement ses données");
+    // PDF : contrat de travail de l'employé sélectionné (pas toute la liste)
+    ui->boutonPdf->setText("Contrat PDF");
+    ui->boutonPdf->setToolTip("Contrat de travail PDF de l'employé sélectionné : uniquement ses données");
 
     // Signaux
     connect(ui->boutonPdf, &QPushButton::clicked, this, &HackTime::exporterPdfEmp);
@@ -2678,6 +3427,12 @@ void HackTime::preparerOngletChargeEmp()
     enTete->resizeSection(2, 190);
     enTete->setSectionResizeMode(5, QHeaderView::Stretch);
     tableauSoupleEmp(ui->tableCharge, QList<QPair<int, int> >() << qMakePair(4, 175));
+
+    // colonne « Service » : pointage par badge (en service depuis..., temps du jour)
+    ui->tableCharge->setColumnCount(7);
+    ui->tableCharge->setHorizontalHeaderItem(6, new QTableWidgetItem("Service (badge)"));
+    enTete->setSectionResizeMode(6, QHeaderView::Fixed);
+    enTete->resizeSection(6, 230);
 
     connect(ui->boutonCorrigerCharge, &QPushButton::clicked, this, &HackTime::corrigerAlertesEmp);
 }
@@ -2804,6 +3559,7 @@ void HackTime::rafraichirToutEmp()
     rafraichirListeEmp();
     rafraichirStatistiquesEmp();
     rafraichirChargeEmp();
+    rafraichirPointageEmp();
     rafraichirAffectationEmp();
     rafraichirDetailsEmp();
 }
@@ -2831,11 +3587,13 @@ void HackTime::rafraichirIndicateursEmp()
 
     // Cloche : alertes de charge + notifications non lues
     const int nonLues = Notification::nombreNonLues();
-    const int total = nombre + nonLues;
+    const int proches = competitionsProchesEmp().size();   // compétitions dans 0 à 2 jours
+    const int total = nombre + nonLues + proches;
     ui->cloche->setText(total > 0 ? QString("🔔 %1").arg(total) : QString("🔔"));
     ui->cloche->setStyleSheet(nombre > 0 ? "QToolButton{color:#d33a3a;}"
-                                         : (nonLues > 0 ? "QToolButton{color:#1a5ae8;}" : ""));
-    ui->cloche->setToolTip(QString("%1 alerte(s), %2 notification(s) non lue(s)").arg(nombre).arg(nonLues));
+                                         : (nonLues + proches > 0 ? "QToolButton{color:#1a5ae8;}" : ""));
+    ui->cloche->setToolTip(QString("%1 alerte(s), %2 notification(s) non lue(s), %3 compétition(s) à venir")
+                               .arg(nombre).arg(nonLues).arg(proches));
 
     // Le menu de la cloche contient un panneau dessiné (alertes + notifications)
     m_menuAlertesEmp->clear();
@@ -2992,6 +3750,7 @@ void HackTime::rafraichirChargeEmp()
         ordre << qMakePair(Employe::charge(m_employes.at(i).getId(), m_competitionsEmp), i);
     std::sort(ordre.begin(), ordre.end(), chargePlusForteEmp);
 
+    const QMap<int, QDateTime> enService = Pointage::enService();
     ui->tableCharge->clearContents();
     ui->tableCharge->setRowCount(ordre.size());
     QFont gras = ui->tableCharge->font();
@@ -3038,6 +3797,22 @@ void HackTime::rafraichirChargeEmp()
         if (resume.isEmpty())
             competitions->setForeground(QColor("#65708b"));
         ui->tableCharge->setItem(ligne, 5, competitions);
+
+        // service du jour (pointage par badge)
+        const qint64 jour = Pointage::secondesAujourdhui(e.getId());
+        const QString total = jour > 0 ? QString("  ·  %1 h %2 aujourd'hui").arg(jour / 3600)
+                                             .arg((jour % 3600) / 60, 2, 10, QChar('0'))
+                                       : QString();
+        ui->tableCharge->setItem(ligne, 6, new QTableWidgetItem);
+        if (enService.contains(e.getId())) {
+            QLabel *p = pastilleEmp("En service depuis " + enService.value(e.getId()).toString("HH:mm"), "vert");
+            p->setToolTip("Début du service : " + enService.value(e.getId()).toString("dd/MM/yyyy HH:mm") + total);
+            ui->tableCharge->setCellWidget(ligne, 6, dansCelluleEmp(p));
+        } else {
+            QTableWidgetItem *hors = celluleEmp("Hors service" + total);
+            hors->setForeground(QColor("#65708b"));
+            ui->tableCharge->setItem(ligne, 6, hors);
+        }
     }
 }
 
@@ -3211,6 +3986,7 @@ void HackTime::signalerNouvellesAlertesEmp(const QList<int> &avant)
     for (int i = 0; i < liste.size(); ++i) {
         if (!avant.contains(liste.at(i).idEmploye)) {
             messageEmp("Alerte : " + liste.at(i).message, true);
+            notificationWindowsEmp("⚠️  HackTime — alerte de charge", liste.at(i).message, true);
             return;
         }
     }
@@ -3455,25 +4231,32 @@ QString HackTime::descriptionFiltresEmp() const
     return filtres.isEmpty() ? "aucun (tous les employés), " + tri : filtres.join(", ") + ", " + tri;
 }
 
-// Export PDF : fiche de l'employé sélectionné, avec uniquement ses données (voir rapportemploye.cpp)
+// Export PDF : contrat de travail de l'employé sélectionné, avec uniquement ses données (voir rapportemploye.cpp)
 void HackTime::exporterPdfEmp()
 {
     const Employe *e = employeParId(m_selectionEmp);
     if (!e) {
-        messageEmp("Sélectionnez un employé dans la liste pour éditer sa fiche PDF.", true);
+        messageEmp("Sélectionnez un employé dans la liste pour éditer son contrat PDF.", true);
         return;
     }
-    const QString nomFichier = "fiche-" + Employe::sansAccents(e->nomComplet()).replace(' ', '-') + ".pdf";
-    QString chemin = QFileDialog::getSaveFileName(this, "Fiche PDF de " + e->nomComplet(), nomFichier,
+    const QString nomFichier = "contrat-" + Employe::sansAccents(e->nomComplet()).replace(' ', '-') + ".pdf";
+    QString chemin = QFileDialog::getSaveFileName(this, "Contrat de travail de " + e->nomComplet(), nomFichier,
                                                   "Document PDF (*.pdf)");
     if (chemin.isEmpty())
         return;
     if (!chemin.endsWith(".pdf", Qt::CaseInsensitive))
         chemin += ".pdf";
 
-    RapportEmploye rapport(QList<Employe>() << *e, m_employes, m_competitionsEmp, auteurEmp(), QString());
+    // l'employeur est représenté par le compte connecté : « Prénom Nom (login) »
+    QString representant = auteurEmp();
+    for (int i = 0; i < m_employes.size(); ++i) {
+        if (m_employes.at(i).getLogin().compare(representant, Qt::CaseInsensitive) == 0)
+            representant = m_employes.at(i).nomComplet() + " (" + m_employes.at(i).getLogin() + ")";
+    }
+
+    RapportEmploye rapport(QList<Employe>() << *e, m_employes, m_competitionsEmp, representant, QString());
     if (rapport.exporterFichePdf(*e, chemin))
-        messageEmp("Fiche PDF de " + e->nomComplet() + " exportée : " + chemin);
+        messageEmp("Contrat de travail de " + e->nomComplet() + " exporté : " + chemin);
     else
         messageEmp("L'export PDF a échoué. Vérifiez que le dossier est accessible.", true);
 }
@@ -3563,6 +4346,335 @@ void HackTime::changerResponsableEmp(int idCompetition, int idEmploye)
     signalerNouvellesAlertesEmp(avant);
 }
 
+// Après « Enregistrer » dans la page Compétitions : chaque nouvelle compétition
+// (ID plus grand que le dernier connu) reçoit le responsable le moins chargé.
+void HackTime::affecterNouvellesCompetitionsEmp()
+{
+    const QList<int> avant = idsEnAlerte();
+    bool nouvelle = false;
+    for (const CompetitionGeree &c : CompetitionGeree::toutes()) {
+        if (c.id <= m_dernierIdCompEmp)
+            continue;
+        m_dernierIdCompEmp = c.id;
+        nouvelle = true;
+        const LigneRapport ligne = Employe::affecterNouvelle(c.id);
+        if (ligne.deplacee && !ligne.nouveau.isEmpty())
+            notifierEmp("AFFECTATION", QString("Nouvelle compétition « %1 » confiée à %2")
+                                           .arg(c.nom, ligne.nouveau));
+        else
+            notifierEmp("AFFECTATION", QString("Nouvelle compétition « %1 » : %2")
+                                           .arg(c.nom, ligne.raison));
+    }
+    if (!nouvelle)
+        return;
+    m_rapportVisibleEmp = false;
+    rafraichirToutEmp();
+    signalerNouvellesAlertesEmp(avant);
+}
+
+// =====================================================================
+//  SCÉNARIO ARDUINO DU MODULE EMPLOYÉS : pointeuse à badge RFID
+//  Arduino Uno + lecteur RC522, sur la MÊME carte que la borne LCD du module
+//  Compétitions (arduino/borne_competitions/borne_competitions.ino) : on utilise
+//  la même liaison série (arduinoComp) ; la borne n'y lit rien, seul ce module lit.
+//  Arduino -> Qt : "BADGE:0A 1B 2C 3D" (un badge passé sur le lecteur)
+//  1er passage : début du service (INSERT dans POINTAGE)
+//  2e passage  : fin du service   (UPDATE de FIN)
+//  Qt -> Arduino : "B|ligne1|ligne2" : message du badge affiché 4 s sur l'écran LCD
+//                  (ex. "B|DEBUT 08:12|YOSR YOSR"), puis la borne reprend son affichage
+// =====================================================================
+void HackTime::preparerPointageEmp()
+{
+    QFrame *carte = new QFrame(ui->ongletCharge);
+    carte->setProperty("carte", true);
+    QVBoxLayout *l = new QVBoxLayout(carte);
+    l->setContentsMargins(18, 16, 18, 16);
+    l->setSpacing(10);
+
+    QHBoxLayout *entete = new QHBoxLayout;
+    QLabel *titre = new QLabel("💳  Pointage par badge (Arduino + RFID)");
+    titre->setProperty("texte", "h2");
+    entete->addWidget(titre);
+    entete->addStretch();
+    m_etatPointeuseEmp = new QLabel;
+    entete->addWidget(m_etatPointeuseEmp);
+    l->addLayout(entete);
+
+    // boutons sur leur propre ligne : l'onglet ne s'élargit pas au-delà de la fenêtre
+    QHBoxLayout *actions = new QHBoxLayout;
+    m_boutonPointeuseEmp = new QPushButton("🔌  Connecter la pointeuse");
+    m_boutonPointeuseEmp->setProperty("variante", "contour");
+    m_boutonPointeuseEmp->setCursor(Qt::PointingHandCursor);
+    actions->addWidget(m_boutonPointeuseEmp);
+    QLabel *libelleChoix = new QLabel("Employé :");
+    actions->addWidget(libelleChoix);
+    m_choixBadgeEmp = new QComboBox;
+    m_choixBadgeEmp->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_choixBadgeEmp->setMinimumWidth(220);
+    m_choixBadgeEmp->setCursor(Qt::PointingHandCursor);
+    actions->addWidget(m_choixBadgeEmp, 1);
+    m_boutonAssocierEmp = new QPushButton("🔗  Associer le prochain badge");
+    m_boutonAssocierEmp->setProperty("variante", "primaire");
+    m_boutonAssocierEmp->setCursor(Qt::PointingHandCursor);
+    actions->addWidget(m_boutonAssocierEmp);
+    m_boutonRetirerBadgeEmp = new QPushButton("Retirer le badge");
+    m_boutonRetirerBadgeEmp->setProperty("variante", "danger");
+    m_boutonRetirerBadgeEmp->setCursor(Qt::PointingHandCursor);
+    actions->addWidget(m_boutonRetirerBadgeEmp);
+    l->addLayout(actions);
+
+    QLabel *aide = new QLabel("Choisissez l'employé, cliquez sur « Associer le prochain badge » puis passez le badge : "
+                              "il lui est attribué (chaque employé a son propre badge). Ensuite, le 1er passage "
+                              "commence son service et le 2e le termine.");
+    aide->setProperty("texte", "discret");
+    aide->setWordWrap(true);
+    l->addWidget(aide);
+
+    m_dernierPassageEmp = new QLabel("Dernier passage : aucun");
+    m_dernierPassageEmp->setStyleSheet("background:#f3f6fc;border:1px solid #e1e7f2;border-radius:9px;padding:8px 12px;");
+    m_dernierPassageEmp->setWordWrap(true);
+    l->addWidget(m_dernierPassageEmp);
+
+    m_tablePointageEmp = new QTableWidget(0, 6);
+    m_tablePointageEmp->setHorizontalHeaderLabels(QStringList() << "Employé" << "Badge" << "Début du service"
+                                                  << "Fin du service" << "Durée" << "État");
+    m_tablePointageEmp->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_tablePointageEmp->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_tablePointageEmp->verticalHeader()->setVisible(false);
+    m_tablePointageEmp->verticalHeader()->setDefaultSectionSize(40);
+    m_tablePointageEmp->setShowGrid(false);
+    m_tablePointageEmp->setMinimumHeight(240);
+    QHeaderView *enTete = m_tablePointageEmp->horizontalHeader();
+    enTete->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    enTete->setSectionResizeMode(QHeaderView::Stretch);
+    enTete->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    enTete->setSectionResizeMode(5, QHeaderView::Fixed);
+    enTete->resizeSection(5, 150);
+    l->addWidget(m_tablePointageEmp);
+
+    ui->dispositionCharge->addWidget(carte, 1);
+
+    connect(m_boutonPointeuseEmp, &QPushButton::clicked, this, [this]() { connecterPointeuseEmp(false); });
+    connect(m_boutonAssocierEmp, &QPushButton::clicked, this, &HackTime::armerAssociationBadgeEmp);
+    connect(m_boutonRetirerBadgeEmp, &QPushButton::clicked, this, &HackTime::retirerBadgeEmp);
+    // autre employé choisi pendant l'attente du badge : c'est lui qui le recevra
+    connect(m_choixBadgeEmp, QOverload<int>::of(&QComboBox::activated), this, [this]() {
+        if (m_associationEmp != 0)
+            m_associationEmp = m_choixBadgeEmp->currentData().toInt();
+        rafraichirPointageEmp();
+    });
+    connect(arduinoComp.getserial(), &QSerialPort::readyRead, this, &HackTime::lirePointeuseEmp);
+
+    // toutes les 5 s : carte rebranchée ? durées des services en cours mises à jour
+    m_timerPointeuseEmp = new QTimer(this);
+    connect(m_timerPointeuseEmp, &QTimer::timeout, this, [this]() {
+        if (!arduinoComp.estConnecte())
+            connecterPointeuseEmp(true);
+        if (ui->stackedHackTime->currentWidget() == ui->pageEmployes)
+            rafraichirPointageEmp();
+    });
+    m_timerPointeuseEmp->start(5000);
+}
+
+// Ouvre la liaison série commune (borne LCD + lecteur de badge) si le module
+// Compétitions ne l'a pas déjà ouverte, puis affiche son état.
+void HackTime::connecterPointeuseEmp(bool silencieux)
+{
+    if (!arduinoComp.estConnecte()) {
+        const int r = arduinoComp.connect_arduino();
+        if (r == 0) {
+            m_tamponPointeuseEmp.clear();
+            if (!silencieux || ui->stackedHackTime->currentWidget() == ui->pageEmployes)
+                messageEmp("Pointeuse connectée sur " + arduinoComp.getarduino_port_name());
+        } else if (!silencieux) {
+#ifdef SANS_SERIALPORT
+            messageEmp("Module Qt Serial Port absent : installez-le avec Qt Maintenance Tool.", true);
+#else
+            messageEmp(r == -1 ? "Aucune carte Arduino branchée (vérifiez le câble USB)."
+                               : "Port de l'Arduino occupé : fermez le moniteur série de l'Arduino IDE.", true);
+#endif
+        }
+    }
+    if (!m_etatPointeuseEmp)
+        return;
+    const bool ok = arduinoComp.estConnecte();
+    m_etatPointeuseEmp->setText(ok ? "Connectée (" + arduinoComp.getarduino_port_name() + ")" : "Non connectée");
+    m_etatPointeuseEmp->setStyleSheet(stylePastilleEmp(ok ? "vert" : "gris"));
+    m_boutonPointeuseEmp->setVisible(!ok);
+}
+
+// message affiché 4 s sur l'écran LCD de la borne (sans accents, comme la borne)
+static QByteArray messageLcdEmp(const QString &ligne1, const QString &ligne2)
+{
+    return QString("B|%1|%2\n").arg(texteLcd(ligne1), texteLcd(ligne2)).toLatin1();
+}
+
+void HackTime::lirePointeuseEmp()
+{
+    m_tamponPointeuseEmp += arduinoComp.read_from_arduino();
+    int fin;
+    while ((fin = m_tamponPointeuseEmp.indexOf('\n')) >= 0) {
+        const QString ligne = QString::fromLatin1(m_tamponPointeuseEmp.left(fin)).trimmed();
+        m_tamponPointeuseEmp.remove(0, fin + 1);
+        if (ligne.startsWith("BADGE:"))
+            traiterBadgeEmp(ligne.mid(6));
+        else if (ligne == "ERREUR_RC522")
+            messageEmp("Lecteur RC522 non détecté : vérifiez les câbles (3.3V, SDA=10, RST=9).", true);
+    }
+}
+
+void HackTime::armerAssociationBadgeEmp()
+{
+    if (m_associationEmp != 0) {                 // second clic : annulation
+        m_associationEmp = 0;
+        rafraichirPointageEmp();
+        return;
+    }
+    const Employe *e = employeParId(m_choixBadgeEmp->currentData().toInt());
+    if (!e) {
+        messageEmp("Choisissez d'abord l'employé qui recevra le badge.", true);
+        return;
+    }
+    if (!arduinoComp.estConnecte())
+        connecterPointeuseEmp(false);
+    m_associationEmp = e->getId();
+    rafraichirPointageEmp();
+    messageEmp("Passez le badge sur le lecteur pour l'associer à " + e->nomComplet() + ".");
+}
+
+void HackTime::retirerBadgeEmp()
+{
+    const Employe *e = employeParId(m_choixBadgeEmp->currentData().toInt());
+    if (!e)
+        return;
+    const QString badge = Pointage::badgeDe(e->getId());
+    if (badge.isEmpty()) {
+        messageEmp(e->nomComplet() + " n'a pas de badge.", true);
+        return;
+    }
+    if (QMessageBox::question(this, "Retirer le badge",
+                              QString("Retirer le badge %1 à %2 ?\nSes pointages déjà enregistrés sont conservés.")
+                                  .arg(badge, e->nomComplet())) != QMessageBox::Yes)
+        return;
+    if (Pointage::retirerBadge(e->getId()))
+        notifierEmp("POINTAGE", QString("Badge %1 retiré à %2").arg(badge, e->nomComplet()));
+    rafraichirPointageEmp();
+}
+
+void HackTime::traiterBadgeEmp(const QString &badge)
+{
+    const QString uid = Pointage::normaliser(badge);
+    if (uid.isEmpty())
+        return;
+    const QString heure = QDateTime::currentDateTime().toString("HH:mm:ss");
+
+    // 1) association du badge à l'employé choisi
+    if (m_associationEmp != 0) {
+        const Employe *e = employeParId(m_associationEmp);
+        const QString nom = e ? e->nomComplet() : Employe::codeDepuisId(m_associationEmp);
+        QString erreur;
+        const bool ok = Pointage::associer(m_associationEmp, uid, &erreur);
+        m_associationEmp = 0;
+        arduinoComp.write_to_arduino(ok ? messageLcdEmp("BADGE ASSOCIE", nom)
+                                        : messageLcdEmp("ERREUR", "BADGE NON ASSOCIE"));
+        if (ok) {
+            m_dernierPassageEmp->setText(QString("🔗  <b>%1</b> — badge <b>%2</b> associé à <b>%3</b>")
+                                             .arg(heure, uid, nom.toHtmlEscaped()));
+            notifierEmp("POINTAGE", QString("Badge %1 associé à %2").arg(uid, nom));
+        } else {
+            messageEmp("Le badge n'a pas pu être associé : " + erreur, true);
+        }
+        rafraichirToutEmp();
+        return;
+    }
+
+    // 2) pointage : début ou fin du service
+    const Pointage::Resultat r = Pointage::scanner(uid);
+    if (!r.ok) {
+        arduinoComp.write_to_arduino(messageLcdEmp("BADGE INCONNU", uid));
+        m_dernierPassageEmp->setText(QString("⛔  <b>%1</b> — badge <b>%2</b> inconnu : sélectionnez un employé "
+                                             "puis « Associer le badge ».").arg(heure, uid));
+        notificationWindowsEmp("💳  Badge inconnu", "Badge " + uid + " : " + r.erreur, true);
+        rafraichirPointageEmp();
+        return;
+    }
+    arduinoComp.write_to_arduino(r.debutService
+                                     ? messageLcdEmp("DEBUT " + r.debut.toString("HH:mm"), r.employe)
+                                     : messageLcdEmp("FIN " + r.fin.toString("HH:mm"), r.employe));
+    QString message;
+    if (r.debutService) {
+        message = QString("%1 a commencé son service à %2").arg(r.employe, r.debut.toString("HH:mm"));
+    } else {
+        Pointage p;
+        p.debut = r.debut;
+        p.fin = r.fin;
+        message = QString("%1 a terminé son service à %2 (durée %3)")
+                      .arg(r.employe, r.fin.toString("HH:mm"), p.duree());
+    }
+    m_dernierPassageEmp->setText(QString("%1  <b>%2</b> — %3")
+                                     .arg(r.debutService ? "🟢" : "🔴", heure, message.toHtmlEscaped()));
+    notifierEmp("POINTAGE", message);
+    rafraichirToutEmp();
+}
+
+void HackTime::rafraichirPointageEmp()
+{
+    if (!m_tablePointageEmp)
+        return;
+    connecterPointeuseEmp(true);
+
+    // liste des employés avec leur badge (pas reconstruite pendant que la liste est ouverte)
+    if (!m_choixBadgeEmp->view()->isVisible()) {
+        const QMap<int, QString> badges = Pointage::badges();
+        QStringList textes;
+        QList<int> ids;
+        for (const Employe &e : m_employes) {
+            ids << e.getId();
+            textes << e.nomComplet() + (badges.contains(e.getId()) ? "   —   💳 " + badges.value(e.getId())
+                                                                  : QString("   —   sans badge"));
+        }
+        bool identique = m_choixBadgeEmp->count() == textes.size();
+        for (int i = 0; identique && i < textes.size(); ++i)
+            identique = m_choixBadgeEmp->itemText(i) == textes.at(i) && m_choixBadgeEmp->itemData(i).toInt() == ids.at(i);
+        if (!identique) {
+            const int choisi = m_choixBadgeEmp->count() ? m_choixBadgeEmp->currentData().toInt() : m_selectionEmp;
+            m_choixBadgeEmp->clear();
+            for (int i = 0; i < textes.size(); ++i)
+                m_choixBadgeEmp->addItem(textes.at(i), ids.at(i));
+            const int index = m_choixBadgeEmp->findData(choisi);
+            m_choixBadgeEmp->setCurrentIndex(index >= 0 ? index : 0);
+        }
+    }
+
+    // bouton d'association : rappelle l'employé qui attend son badge
+    if (m_associationEmp != 0) {
+        const Employe *e = employeParId(m_associationEmp);
+        m_boutonAssocierEmp->setText("⏳  Passez le badge pour " + (e ? e->nomComplet() : QString()) + "  (annuler)");
+    } else {
+        m_boutonAssocierEmp->setText("🔗  Associer le prochain badge");
+    }
+    m_boutonRetirerBadgeEmp->setEnabled(m_associationEmp == 0);
+
+    const QList<Pointage> liste = Pointage::derniers(50);
+    m_tablePointageEmp->clearContents();
+    m_tablePointageEmp->setRowCount(liste.size());
+    QFont gras = m_tablePointageEmp->font();
+    gras.setBold(true);
+    for (int i = 0; i < liste.size(); ++i) {
+        const Pointage &p = liste.at(i);
+        QTableWidgetItem *nom = celluleEmp(p.employe);
+        nom->setFont(gras);
+        m_tablePointageEmp->setItem(i, 0, nom);
+        m_tablePointageEmp->setItem(i, 1, celluleEmp(p.badge.isEmpty() ? QString("—") : p.badge));
+        m_tablePointageEmp->setItem(i, 2, celluleEmp(p.debut.toString("dd/MM/yyyy  HH:mm:ss")));
+        m_tablePointageEmp->setItem(i, 3, celluleEmp(p.enCours() ? QString("—") : p.fin.toString("dd/MM/yyyy  HH:mm:ss")));
+        m_tablePointageEmp->setItem(i, 4, celluleEmp(p.duree()));
+        m_tablePointageEmp->setItem(i, 5, new QTableWidgetItem);
+        m_tablePointageEmp->setCellWidget(i, 5, dansCelluleEmp(pastilleEmp(p.enCours() ? "En service" : "Terminé",
+                                                                           p.enCours() ? "vert" : "gris")));
+    }
+}
+
 void HackTime::ajouterEmployesDemo()
 {
     QMessageBox boite(this);
@@ -3593,6 +4705,16 @@ void HackTime::ajouterEmployesDemo()
 // ======================================================================
 //  Notifications (table NOTIFICATION) et mot de passe oublié
 // ======================================================================
+
+// « aujourd'hui », « demain », « dans 2 jours »
+static QString texteJoursEmp(int jours)
+{
+    if (jours == 0)
+        return "aujourd'hui";
+    if (jours == 1)
+        return "demain";
+    return QString("dans %1 jours").arg(jours);
+}
 
 // Couleurs d'une notification selon son action (fond de la pastille, couleur de l'icône)
 static void couleursActionEmp(const QString &action, QString *fond, QString *encre)
@@ -3808,6 +4930,33 @@ QWidget *HackTime::panneauNotificationsEmp(const QList<Alerte> &alertes, int non
         }
     }
 
+    // ---- compétitions qui commencent aujourd'hui, demain ou dans 2 jours (ouvrent l'onglet Affectation)
+    const QList<RappelCompetitionEmp> proches = competitionsProchesEmp();
+    if (!proches.isEmpty()) {
+        QLabel *sectionProches = new QLabel(QString("COMPÉTITIONS À VENIR  ·  %1").arg(proches.size()));
+        sectionProches->setObjectName("sectionNotif");
+        sectionProches->setContentsMargins(4, 8, 0, 2);
+        liste->addWidget(sectionProches);
+        for (int i = 0; i < proches.size(); ++i) {
+            const CompetitionGeree &c = proches.at(i).competition;
+            const QString quand = texteJoursEmp(proches.at(i).jours);
+            const QString role = proches.at(i).role == "responsable" ? "vous en êtes responsable"
+                               : proches.at(i).role == "jury"       ? "vous êtes jury"
+                                                                    : c.libelleMode();
+            QFrame *ligne = ligneNotificationEmp("📅", proches.at(i).jours == 0 ? "#fff0dc" : "#e2ebff",
+                                                 proches.at(i).jours == 0 ? "#a85f00" : "#1a5ae8",
+                                                 quand.left(1).toUpper() + quand.mid(1),
+                                                 QString("« %1 » commence %2").arg(c.nom, quand),
+                                                 c.dateDebut.toString("dd/MM/yyyy") + "  ·  " + role,
+                                                 proches.at(i).jours <= 1, false);
+            new ClicEmp(ligne, [this]() {
+                m_menuAlertesEmp->close();
+                ui->onglets->setCurrentIndex(3);
+            });
+            liste->addWidget(ligne);
+        }
+    }
+
     // ---- 8 dernières modifications
     QLabel *section = new QLabel("ACTIVITÉ RÉCENTE");
     section->setObjectName("sectionNotif");
@@ -3863,23 +5012,199 @@ QString HackTime::auteurEmp() const
 void HackTime::notifierEmp(const QString &action, const QString &message)
 {
     Notification n(action, message, auteurEmp());
-    if (n.ajouter())
+    if (n.ajouter()) {
         m_dernierIdNotifEmp = Notification::dernierId();   // déjà affichée : pas de doublon
+        notificationWindowsEmp(n.icone() + "  HackTime — Gestion des employés", message);
+    }
     rafraichirIndicateursEmp();
 }
 
 // Toutes les 15 s : une notification enregistrée ailleurs (autre poste, mot de passe
-// réinitialisé...) met la cloche à jour et s'affiche en bas de la page.
+// réinitialisé...) met la cloche à jour, s'affiche en bas de la page et dans Windows.
 void HackTime::verifierNotificationsEmp()
 {
     const int dernier = Notification::dernierId();
     if (dernier <= m_dernierIdNotifEmp)
         return;
+    const int ancien = m_dernierIdNotifEmp;
     m_dernierIdNotifEmp = dernier;
     rafraichirIndicateursEmp();
-    const QList<Notification> nouvelles = Notification::dernieres(1);
-    if (!nouvelles.isEmpty() && ui->stackedHackTime->currentWidget() == ui->pageEmployes)
+
+    QList<Notification> nouvelles;
+    const QList<Notification> dernieres = Notification::dernieres(10);
+    for (int i = 0; i < dernieres.size(); ++i) {
+        if (dernieres.at(i).getId() > ancien)
+            nouvelles << dernieres.at(i);
+    }
+    if (nouvelles.isEmpty())
+        return;
+    if (ui->stackedHackTime->currentWidget() == ui->pageEmployes)
         messageEmp("🔔  " + nouvelles.first().getMessage());
+    if (ui->stackedHackTime->currentWidget() == ui->pageLogin)
+        return;   // pas de notification Windows avant la connexion
+    if (nouvelles.size() == 1)
+        notificationWindowsEmp(nouvelles.first().icone() + "  HackTime — nouvelle notification",
+                               nouvelles.first().getMessage() + "\npar " + nouvelles.first().getAuteur());
+    else
+        notificationWindowsEmp(QString("🔔  HackTime — %1 nouvelles notifications").arg(nouvelles.size()),
+                               nouvelles.first().getMessage() + "\n… et " + QString::number(nouvelles.size() - 1)
+                                   + " autre(s). Cliquez pour ouvrir HackTime.");
+}
+
+// ---------------------------------------------------------------- Notifications Windows
+
+// Icône HackTime dans la zone de notification de Windows (à côté de l'horloge)
+void HackTime::preparerNotificationsWindowsEmp()
+{
+    if (!QSystemTrayIcon::isSystemTrayAvailable())
+        return;
+    m_trayEmp = new QSystemTrayIcon(QIcon(":/images/icon.png"), this);
+    m_trayEmp->setToolTip("HackTime — Gestion des employés");
+
+    QMenu *menuTray = new QMenu(this);
+    QAction *afficher = menuTray->addAction("Afficher HackTime");
+    connect(afficher, &QAction::triggered, this, &HackTime::afficherFenetreEmp);
+    QAction *historique = menuTray->addAction("Historique des notifications");
+    connect(historique, &QAction::triggered, this, [this]() {
+        afficherFenetreEmp();
+        afficherHistoriqueEmp();
+    });
+    m_trayEmp->setContextMenu(menuTray);
+
+    // clic sur la notification Windows ou sur l'icône : HackTime revient au premier plan
+    connect(m_trayEmp, &QSystemTrayIcon::messageClicked, this, &HackTime::afficherFenetreEmp);
+    connect(m_trayEmp, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason raison) {
+        if (raison == QSystemTrayIcon::Trigger || raison == QSystemTrayIcon::DoubleClick)
+            afficherFenetreEmp();
+    });
+    m_trayEmp->show();
+}
+
+// Notification Windows (bannière en bas à droite + centre de notifications)
+void HackTime::notificationWindowsEmp(const QString &titre, const QString &message, bool alerte)
+{
+    if (!m_trayEmp || !m_notifsWindowsEmp)
+        return;
+    m_trayEmp->showMessage(titre, message, alerte ? QSystemTrayIcon::Warning : QSystemTrayIcon::Information, 6000);
+}
+
+// ---------------------------------------------------------------- Rappels de compétitions proches
+
+// Compétitions (planifiées ou en cours) qui commencent aujourd'hui, demain ou dans 2 jours
+// et qui concernent le compte connecté : celles qu'il gère (GERER) ou juge (ID_JURY) ;
+// toutes pour un compte administrateur (accès TOUT).
+QList<RappelCompetitionEmp> HackTime::competitionsProchesEmp() const
+{
+    QList<RappelCompetitionEmp> proches;
+    const QString login = auteurEmp();
+    int idConnecte = 0;
+    for (int i = 0; i < m_employes.size(); ++i) {
+        if (m_employes.at(i).getLogin().compare(login, Qt::CaseInsensitive) == 0)
+            idConnecte = m_employes.at(i).getId();
+    }
+    if (idConnecte == 0)
+        return proches;
+    const bool administrateur = Employe::acces(idConnecte) == "TOUT";
+
+    QList<int> jugees;
+    const QList<CompetitionGeree> jury = CompetitionGeree::jugeesPar(idConnecte);
+    for (int i = 0; i < jury.size(); ++i)
+        jugees << jury.at(i).id;
+
+    const QDate aujourdhui = QDate::currentDate();
+    const QList<CompetitionGeree> competitions = CompetitionGeree::toutes();
+    for (int i = 0; i < competitions.size(); ++i) {
+        const CompetitionGeree &c = competitions.at(i);
+        const qint64 jours = aujourdhui.daysTo(c.dateDebut);
+        if (c.statut == "TERMINEE" || jours < 0 || jours > 2)
+            continue;
+        QString role;
+        if (c.responsables.contains(idConnecte))
+            role = "responsable";
+        else if (jugees.contains(c.id))
+            role = "jury";
+        else if (administrateur)
+            role = "administration";
+        else
+            continue;
+        RappelCompetitionEmp rappel;
+        rappel.competition = c;
+        rappel.jours = int(jours);
+        rappel.role = role;
+        proches << rappel;
+    }
+    std::sort(proches.begin(), proches.end(), [](const RappelCompetitionEmp &a, const RappelCompetitionEmp &b) {
+        return a.jours < b.jours;
+    });
+    return proches;
+}
+
+// Notification Windows pour chaque compétition proche, une seule fois par jour
+// (les rappels déjà affichés sont mémorisés dans QSettings : login|compétition|date)
+void HackTime::verifierRappelsEmp()
+{
+    if (ui->stackedHackTime->currentWidget() == ui->pageLogin)
+        return;   // rappels seulement une fois connecté
+    QSettings reglages("HackTime", "Employes");
+    const QString aujourdhui = QDate::currentDate().toString("yyyy-MM-dd");
+    QStringList dejaVus;
+    const QStringList memorises = reglages.value("rappels").toStringList();
+    for (int i = 0; i < memorises.size(); ++i) {
+        if (memorises.at(i).endsWith("|" + aujourdhui))   // on oublie les rappels des jours passés
+            dejaVus << memorises.at(i);
+    }
+
+    const QList<RappelCompetitionEmp> proches = competitionsProchesEmp();
+    QList<RappelCompetitionEmp> nouveaux;
+    for (int i = 0; i < proches.size(); ++i) {
+        const QString cle = auteurEmp().toLower() + "|" + QString::number(proches.at(i).competition.id) + "|" + aujourdhui;
+        if (dejaVus.contains(cle))
+            continue;
+        dejaVus << cle;
+        nouveaux << proches.at(i);
+    }
+    reglages.setValue("rappels", dejaVus);
+    if (nouveaux.isEmpty())
+        return;
+
+    // Windows ne garde que la dernière bulle envoyée au même moment : plusieurs rappels
+    // sont donc regroupés dans une seule notification.
+    if (nouveaux.size() == 1) {
+        const RappelCompetitionEmp &r = nouveaux.first();
+        const QString role = r.role == "responsable" ? "Vous en êtes responsable"
+                           : r.role == "jury"       ? "Vous faites partie du jury"
+                                                    : "Compétition de la plateforme";
+        notificationWindowsEmp(QString("📅  HackTime — compétition %1").arg(texteJoursEmp(r.jours)),
+                               QString("« %1 » commence %2 (%3).\n%4 · %5")
+                                   .arg(r.competition.nom, texteJoursEmp(r.jours),
+                                        r.competition.dateDebut.toString("dd/MM/yyyy"), role, r.competition.libelleMode()),
+                               r.jours == 0);
+    } else {
+        QStringList lignes;
+        bool aujourdhuiInclus = false;
+        for (int i = 0; i < nouveaux.size(); ++i) {
+            lignes << QString("• « %1 » %2 (%3)").arg(nouveaux.at(i).competition.nom, texteJoursEmp(nouveaux.at(i).jours),
+                                                       nouveaux.at(i).competition.dateDebut.toString("dd/MM"));
+            aujourdhuiInclus = aujourdhuiInclus || nouveaux.at(i).jours == 0;
+        }
+        notificationWindowsEmp(QString("📅  HackTime — %1 compétitions à venir").arg(nouveaux.size()),
+                               lignes.join("\n"), aujourdhuiInclus);
+    }
+    if (ui->stackedHackTime->currentWidget() == ui->pageEmployes)
+        rafraichirIndicateursEmp();   // seulement s'il y a du nouveau : un panneau ouvert n'est pas refermé
+}
+
+void HackTime::afficherFenetreEmp()
+{
+    if (isMinimized())
+        showNormal();
+    show();
+    raise();
+    activateWindow();
+    // si le compte est connecté, on ouvre la page Employés (la page de connexion reste sinon)
+    if (ui->stackedHackTime->currentWidget() != ui->pageLogin
+        && ui->stackedHackTime->currentWidget() != ui->pageEmployes && accesAutorise("EMPLOYES"))
+        allerEmployes();
 }
 
 // Historique complet (QTableView + QSqlQueryModel) ; tout passe à « lu »
