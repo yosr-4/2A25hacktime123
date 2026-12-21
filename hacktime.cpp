@@ -2283,10 +2283,25 @@ static QString heureCourte(const QString &hhmm)
 static QVector<Competition> competitionsBorne(const QVector<Competition> &toutes)
 {
     const QDate aujourdhui = QDate::currentDate();
+    // 1) le statut choisi dans l'application décide : seulement les compétitions « En cours »
     QVector<Competition> enCours;
     for (const Competition &c : toutes)
-        if (c.getStatut() == "En cours" || (c.getDateDebut() <= aujourdhui && aujourdhui <= c.getDateFin()))
+        if (c.getStatut() == "En cours")
             enCours.append(c);
+    // 2) aucune « En cours » : celles dont les dates couvrent aujourd'hui (sauf terminées / annulées)
+    if (enCours.isEmpty())
+        for (const Competition &c : toutes)
+            if (c.getDateDebut() <= aujourdhui && aujourdhui <= c.getDateFin()
+                && !c.getStatut().startsWith("Termin") && !c.getStatut().startsWith("Annul"))
+                enCours.append(c);
+    // ordre : d'abord celles dont les dates couvrent AUJOURD'HUI, puis les autres,
+    // chaque groupe trié par date de début
+    std::stable_sort(enCours.begin(), enCours.end(), [&](const Competition &x, const Competition &y) {
+        const bool xAuj = x.getDateDebut() <= aujourdhui && aujourdhui <= x.getDateFin();
+        const bool yAuj = y.getDateDebut() <= aujourdhui && aujourdhui <= y.getDateFin();
+        if (xAuj != yAuj) return xAuj;
+        return x.getDateDebut() < y.getDateDebut();
+    });
     if (!enCours.isEmpty()) return enCours;
 
     int prochaine = -1;                  // date de début la plus proche à partir d'aujourd'hui
