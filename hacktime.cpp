@@ -2478,7 +2478,7 @@ void HackTime::preparerPlanningComp()
     QLabel *lc = new QLabel("Compétition");
     QLabel *lj = new QLabel("Jour");
     for (QLabel *l : {lc, lj}) l->setStyleSheet("color:#475569; font-weight:bold;");
-    QPushButton *btnAffiche = new QPushButton("🖨️  Affiche du jour");
+    QPushButton *btnAffiche = new QPushButton("🖨️  Affiche du planning");
     btnAffiche->setToolTip("Affiche PDF du planning du jour, à imprimer ou à partager");
     btnAffiche->setCursor(Qt::PointingHandCursor);
     btnAffiche->setStyleSheet("QPushButton { background:#FFFFFF; color:#1a5ae8; border:1px solid #1a5ae8;"
@@ -2895,20 +2895,25 @@ void HackTime::effacerJourneeComp()
 //    Environnement, réseau de neurones pour l'IA, immeubles pour Ville intelligente...)
 void HackTime::exporterPlanningPdfComp()
 {
+    // tous les jours de la compétition dans UN SEUL PDF : une page par jour
+    // (requête Oracle : Competition::planning, triée par jour puis par heure)
     const int id = idPlanningComp();
-    const int jour = planJourComp->currentData().toInt();
     Competition c;
     for (const Competition &x : listeComp)
         if (x.getId() == id) c = x;
-    if (id <= 0 || planEtapesComp.isEmpty()) {
-        QMessageBox::information(this, "Affiche du jour", "Enregistrez d'abord le planning de ce jour.");
+    QMap<int, QVector<EtapePlanning>> parJour;
+    if (id > 0)
+        for (const EtapePlanning &e : Competition::planning(id)) parJour[e.jour].append(e);
+    if (parJour.isEmpty()) {
+        QMessageBox::information(this, "Affiche du planning",
+                                 "Cette compétition n'a pas encore de planning : enregistrez au moins une journée.");
         return;
     }
     const QString dossier = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + "/HackTime";
     QDir().mkpath(dossier);
     QString chemin = QFileDialog::getSaveFileName(
         this, "Affiche du planning",
-        dossier + QString("/Planning_%1_Jour%2.pdf").arg(c.getNom().simplified().replace(' ', '_')).arg(jour),
+        dossier + QString("/Planning_%1.pdf").arg(c.getNom().simplified().replace(' ', '_')),
         "Document PDF (*.pdf)");
     if (chemin.isEmpty()) return;
     if (!chemin.endsWith(".pdf", Qt::CaseInsensitive)) chemin += ".pdf";
@@ -2922,7 +2927,7 @@ void HackTime::exporterPlanningPdfComp()
     pdf.setCreator("HackTime");
     QPainter p;
     if (!p.begin(&pdf)) {
-        QMessageBox::warning(this, "Affiche du jour",
+        QMessageBox::warning(this, "Affiche du planning",
                              "Impossible de créer le fichier. Il est peut-être ouvert : fermez-le et réessayez.");
         return;
     }
@@ -2937,8 +2942,14 @@ void HackTime::exporterPlanningPdfComp()
         return f;
     };
 
-    // ---- décor du thème : dégradé + motif (feuilles, circuits, immeubles...)
     const StyleAfficheComp style = styleAfficheComp(c.getTheme());
+    const QList<int> jours = parJour.keys();
+    for (int page = 0; page < jours.size(); ++page) {
+    const int jour = jours.at(page);
+    const QVector<EtapePlanning> &etapes = parJour[jour];
+    if (page > 0) pdf.newPage();
+
+    // ---- décor du thème : dégradé + motif (feuilles, circuits, immeubles...)
     QLinearGradient fond(0, 0, 595, 842);
     fond.setColorAt(0.0, style.fond1);
     fond.setColorAt(0.6, style.fond2);
@@ -2973,7 +2984,10 @@ void HackTime::exporterPlanningPdfComp()
         p.drawText(r, Qt::AlignCenter, t);
     };
     pastille(QRectF(70, 198, 270, 28), date);
-    pastille(QRectF(350, 198, 175, 28), "SALLE : " + planEtapesComp.first().salle);
+    QString salle = c.getSalle();
+    for (const EtapePlanning &e : etapes)
+        if (salle.isEmpty() && e.salle != "-") salle = e.salle;
+    pastille(QRectF(350, 198, 175, 28), "SALLE : " + (salle.isEmpty() ? QString("EN LIGNE") : salle));
 
     // ---- carte claire qui porte la frise (lisible sur tous les décors)
     const QRectF carte(45, 244, 505, 520);
@@ -2981,14 +2995,14 @@ void HackTime::exporterPlanningPdfComp()
     p.setBrush(QColor(255, 255, 255, 235));
     p.drawRoundedRect(carte, 18, 18);
 
-    const int n = int(planEtapesComp.size());
+    const int n = int(etapes.size());
     const double haut = carte.top() + 22, bas = carte.bottom() - 22;
     const double pas = qMin(66.0, (bas - haut) / n);
     const double xLigne = 160;
     p.setPen(QPen(style.accent, 2.5));
     p.drawLine(QPointF(xLigne, haut + pas / 2), QPointF(xLigne, haut + pas * (n - 0.5)));
     for (int i = 0; i < n; ++i) {
-        const EtapePlanning &e = planEtapesComp.at(i);
+        const EtapePlanning &e = etapes.at(i);
         const bool pause = e.type == "PAUSE" || e.type == "REPAS";
         const double y = haut + pas * i + pas / 2;
 
@@ -3025,9 +3039,11 @@ void HackTime::exporterPlanningPdfComp()
     p.drawText(QRectF(40, 780, 515, 24), Qt::AlignCenter, style.slogan);
     p.setPen(style.bandeau);
     p.setFont(police(12, QFont::Bold));
-    p.drawText(QRectF(40, 804, 515, 20), Qt::AlignCenter, "HACKTIME  ·  " + c.getNom().toUpper());
+    p.drawText(QRectF(40, 804, 515, 20), Qt::AlignCenter,
+               QString("HACKTIME  ·  %1  ·  PAGE %2 / %3").arg(c.getNom().toUpper()).arg(page + 1).arg(jours.size()));
+    }   // fin de la page du jour
     p.end();
-    afficherFichierComp("Affiche du jour", chemin);
+    afficherFichierComp("Affiche du planning", chemin);
 }
 
 // =====================================================================
