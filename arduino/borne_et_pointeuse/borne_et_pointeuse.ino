@@ -2,8 +2,11 @@
    HackTime - Carte Arduino commune à deux scénarios (un seul Arduino Uno)
 
    1) Module « Gestion des compétitions » : borne de la compétition en cours
-      (LCD Keypad Shield 1602). Qt envoie un écran toutes les 5 secondes :
-        C|ligne1|ligne2      afficher deux lignes (défilement si > 16 caractères)
+      (LCD Keypad Shield 1602). Qt lit Oracle et envoie un écran par jour de compétition :
+        C|ligne1|ligne2
+        ligne 1 = nom de la compétition + salle   ex. AI FOR GOODD - SALLE AMPHI 1
+        ligne 2 = tout le planning du jour         ex. JOUR 1 : 9H OUVERTURE > 11H PAUSE CAFE > ...
+      Une ligne de plus de 16 caractères défile en continu (en boucle).
 
    2) Module « Gestion des employés » : pointeuse à badge RFID (lecteur RC522)
       Arduino -> Qt : BADGE:0A 1B 2C 3D     un badge passé sur le lecteur
@@ -34,8 +37,10 @@ const int RC522_RST = 3;
 MFRC522 lecteur(RC522_SDA, RC522_RST);
 
 const int LARGEUR = 16;
-const int PAUSE = 3;                  // attente au début et à la fin du défilement
-const unsigned long VITESSE = 180;    // ms entre deux décalages
+const unsigned long VITESSE = 250;    // ms entre deux décalages (même valeur que dans Qt)
+const unsigned long ATTENTE = 1500;   // pause avant de commencer à défiler
+const int ESPACE = 4;                 // blancs entre la fin et le début d'un texte qui défile
+const int TAILLE_MAX = 300;           // longueur max d'un message reçu de Qt
 const unsigned long DUREE_BADGE = 4000;    // message du badge affiché 4 s
 const unsigned long ANTI_REBOND = 2500;    // même badge ignoré pendant 2,5 s
 
@@ -44,14 +49,26 @@ String ligne1, ligne2;                // texte affiché
 String borne1, borne2;                // dernier écran de la borne (restauré après un badge)
 int pos1 = 0, pos2 = 0;               // position du défilement de chaque ligne
 unsigned long dernierDecalage = 0;
+unsigned long debutAffichage = 0;     // moment où l'écran actuel a été affiché
 unsigned long finMessageBadge = 0;    // 0 = la borne affiche ses écrans
 String dernierBadge;
 unsigned long dernierPassage = 0;
 
 // ----------------------------------------------------------------- LCD
+// les 16 caractères visibles d'une ligne
+// ligne courte : affichée telle quelle ; ligne longue : défilement en boucle « texte    texte »
+// (caractère par caractère, sans recopier le texte : la Uno n'a que 2 Ko de mémoire)
 String fenetre(const String &s, int pos) {
-  if (pos < 0) pos = 0;
-  String f = s.substring(pos, pos + LARGEUR);
+  String f;
+  if ((int)s.length() <= LARGEUR) {
+    f = s;
+  } else {
+    const int tour = s.length() + ESPACE;
+    for (int i = 0; i < LARGEUR; i++) {
+      const int k = (pos + i) % tour;
+      f += (k < (int)s.length()) ? s.charAt(k) : ' ';
+    }
+  }
   while (f.length() < LARGEUR) f += ' ';
   return f;
 }
@@ -63,17 +80,19 @@ void dessiner() {
   lcd.print(fenetre(ligne2, pos2));
 }
 
+// décale une ligne longue d'un caractère ; après un tour complet, on recommence
 void avancer(const String &s, int &pos) {
   if ((int)s.length() <= LARGEUR) return;
   pos++;
-  if (pos > (int)s.length() - LARGEUR + PAUSE) pos = -PAUSE;
+  if (pos >= (int)s.length() + ESPACE) pos = 0;
 }
 
 void afficher(const String &l1, const String &l2) {
   ligne1 = l1;
   ligne2 = l2;
-  pos1 = -PAUSE;
-  pos2 = -PAUSE;
+  pos1 = 0;
+  pos2 = 0;
+  debutAffichage = millis();
   dessiner();
 }
 
@@ -150,7 +169,7 @@ void loop() {
       recu.trim();
       traiter(recu);
       recu = "";
-    } else if (recu.length() < 100) {
+    } else if ((int)recu.length() < TAILLE_MAX) {
       recu += c;
     }
   }
@@ -163,8 +182,8 @@ void loop() {
     afficher(borne1, borne2);
   }
 
-  // défilement des lignes longues
-  if (millis() - dernierDecalage >= VITESSE) {
+  // défilement des lignes longues (après une petite attente pour lire le début)
+  if (millis() - debutAffichage >= ATTENTE && millis() - dernierDecalage >= VITESSE) {
     dernierDecalage = millis();
     avancer(ligne1, pos1);
     avancer(ligne2, pos2);

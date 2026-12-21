@@ -4,7 +4,7 @@
 
    1) Le participant tape son code personnel (6 chiffres) puis '#'.
       L'Arduino envoie à Qt, 9600 bauds, une ligne :   K|123456
-   2) Qt vérifie le code dans Oracle (tables CODE_ACCES_PARTICIPANT, PARTICIPANT...)
+   2) Qt vérifie le code dans Oracle (colonne CODE_ACCES de la table PARTICIPANT)
       et répond par une ligne :
         R|OK|PRENOM NOM   -> le servomoteur ouvre la porte 5 secondes puis la referme
         R|KO              -> la porte reste fermée

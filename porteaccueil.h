@@ -10,8 +10,8 @@
 //                            R|KO              porte fermée
 //
 // Programme de la carte (clavier + moteur) : arduino/porte_moteur/porte_moteur.ino
-// Tables Oracle : CODE_ACCES_PARTICIPANT, JOURNAL_PORTE, ACCUEIL_EQUIPE (voir PORTE_CODES_ACCES.sql).
-// Les tables PARTICIPANT, EQUIPE et COMPETITION ne sont pas modifiées.
+// Le code est la colonne PARTICIPANT.CODE_ACCES ; tables JOURNAL_PORTE et ACCUEIL_EQUIPE (voir PORTE_CODES_ACCES.sql).
+// Les tables EQUIPE et COMPETITION ne sont pas modifiées.
 
 #include <QByteArray>
 #include <QElapsedTimer>
@@ -39,6 +39,7 @@ public:
     explicit PorteAccueil(QObject *parent = nullptr);
 
     bool connecter();                              // à rappeler tant que la carte n'est pas connectée
+    void deconnecter();                            // libère le port série
     bool estConnecte() const { return m_arduino.estConnecte(); }
     QString etat() const;
 
@@ -46,7 +47,7 @@ public:
     // Appelée automatiquement quand le clavier envoie K|code, ou à la main (champ de test).
     Resultat traiterCode(const QString &code);
 
-    // Crée les tables nécessaires si elles n'existent pas encore.
+    // Crée la colonne PARTICIPANT.CODE_ACCES et les tables nécessaires si elles n'existent pas encore.
     static void assurerTables();
     // Donne un code unique à 6 chiffres à chaque participant qui n'en a pas. Retourne le nombre créé.
     static int genererCodesManquants();

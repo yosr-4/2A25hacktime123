@@ -1,7 +1,11 @@
-#include <QRegularExpressionValidator>
-#include <QFile>
 #include "equipes.h"
 #include "porteaccueil.h"
+#include <QFile>
+#include <QTextStream>
+#include <QRegularExpressionValidator>
+#include <QSqlRecord>
+#include <QMap>
+#include <QPainterPath>
 #include <QString>
 #include <QMainWindow>
 #include <QWidget>
@@ -76,6 +80,90 @@ void remplirComboVilles(QComboBox *combo, const QString &villeActuelle = QString
     }
     int index = combo->findText(villeActuelle, Qt::MatchFixedString);
     combo->setCurrentIndex(index >= 0 ? index : 0);
+}
+
+// Lieu (adresse / localisation) d'une compétition : c'est là que les équipes sont accueillies.
+// La table COMPETITION n'est pas modifiée : le lieu est lu dans la table LIEU_COMPETITION
+// (ID_COMPETITION, ADRESSE, VILLE, LATITUDE, LONGITUDE). Si la table COMPETITION possède déjà
+// de telles colonnes, elles sont aussi utilisées.
+QList<LieuCompetition> chargerLieuxCompetitions()
+{
+    QList<LieuCompetition> res;
+    QSqlDatabase db = QSqlDatabase::database();
+    if (!db.isValid() || !db.isOpen()) return res;
+
+    QSqlQuery q(db);
+    if (!q.exec("SELECT * FROM COMPETITION ORDER BY ID_COMPETITION")) {
+        qDebug() << "Erreur lecture COMPETITION :" << q.lastError().text();
+        return res;
+    }
+    const QSqlRecord rec = q.record();
+    auto trouver = [&](const QStringList &noms) {
+        for (const QString &n : noms) {
+            const int i = rec.indexOf(n);
+            if (i >= 0) return i;
+        }
+        return -1;
+    };
+    const int cId   = trouver({"ID_COMPETITION"});
+    const int cNom  = trouver({"NOM"});
+    const int cAdr  = trouver({"ADRESSE", "LIEU", "LOCALISATION"});
+    const int cVil  = trouver({"VILLE"});
+    const int cLat  = trouver({"LATITUDE"});
+    const int cLon  = trouver({"LONGITUDE"});
+    const int cDate = trouver({"DATE_DEBUT"});
+
+    while (q.next()) {
+        LieuCompetition l;
+        l.id = cId >= 0 ? q.value(cId).toInt() : 0;
+        l.nom = cNom >= 0 ? q.value(cNom).toString().trimmed() : QString::number(l.id);
+        l.adresse = cAdr >= 0 ? q.value(cAdr).toString().trimmed() : QString();
+        l.ville = cVil >= 0 ? q.value(cVil).toString().trimmed() : QString();
+        if (cDate >= 0) l.date = q.value(cDate).toDate().toString("dd/MM/yyyy");
+        if (cLat >= 0 && cLon >= 0 && !q.value(cLat).isNull() && !q.value(cLon).isNull()) {
+            l.lat = q.value(cLat).toDouble();
+            l.lon = q.value(cLon).toDouble();
+        }
+        res.append(l);
+    }
+
+    // Table dédiée au lieu des compétitions (prioritaire). Absente => on ignore sans erreur.
+    QSqlQuery ql(db);
+    if (ql.exec("SELECT ID_COMPETITION, ADRESSE, VILLE, LATITUDE, LONGITUDE FROM LIEU_COMPETITION")) {
+        while (ql.next()) {
+            const int id = ql.value(0).toInt();
+            for (LieuCompetition &l : res) {
+                if (l.id != id) continue;
+                l.adresse = ql.value(1).toString().trimmed();
+                l.ville = ql.value(2).toString().trimmed();
+                if (!ql.value(3).isNull() && !ql.value(4).isNull()) {
+                    l.lat = ql.value(3).toDouble();
+                    l.lon = ql.value(4).toDouble();
+                }
+                break;
+            }
+        }
+    } else {
+        qDebug() << "Table LIEU_COMPETITION indisponible :" << ql.lastError().text();
+    }
+
+    // Position : coordonnées exactes, sinon ville (colonne ou trouvée dans l'adresse).
+    for (LieuCompetition &l : res) {
+        l.localisee = (l.lat != 0.0 || l.lon != 0.0);
+        if (l.localisee) continue;
+        for (const auto &v : villesTunisie) {
+            const bool parVille = !l.ville.isEmpty() && v.first.compare(l.ville, Qt::CaseInsensitive) == 0;
+            const bool parAdresse = !l.adresse.isEmpty() && l.adresse.contains(v.first, Qt::CaseInsensitive);
+            if (parVille || parAdresse) {
+                l.lat = v.second.first;
+                l.lon = v.second.second;
+                l.localisee = true;
+                if (l.ville.isEmpty()) l.ville = v.first;
+                break;
+            }
+        }
+    }
+    return res;
 }
 
 bool nomValide(const QString &value) {
@@ -369,6 +457,7 @@ class CarteEquipesWidget : public QWidget {
     struct Marqueur { QPointF position; int index; QColor couleur; };
 
     QList<Equipe> equipes;
+    QList<LieuCompetition> lieux;
     QNetworkAccessManager *reseau = nullptr;
     QHash<quint64, QPixmap> cacheTuiles;
     QSet<quint64> enCours;
@@ -377,7 +466,11 @@ class CarteEquipesWidget : public QWidget {
 
     double centreLat = 36.8065;
     double centreLon = 10.1815;
-    int zoom = 12;
+    double zoom = 12.0;          // zoom affiché (fractionnaire, animé)
+    double zoomCible = 12.0;     // zoom visé
+    QPointF ancreEcran;          // point de l'écran qui reste fixe pendant le zoom
+    double ancreLat = 0.0, ancreLon = 0.0;
+    QTimer *timerZoom = nullptr;
 
     QPoint dernierPoint;
     QPoint pointPression;
@@ -395,18 +488,19 @@ class CarteEquipesWidget : public QWidget {
     static constexpr double PI_ = 3.14159265358979323846;
 
     // ---- Projection Web Mercator (EPSG:3857) en pixels "monde" au niveau de zoom z ----
-    static double mondeX(double lon, int z) {
-        return (lon + 180.0) / 360.0 * 256.0 * double(1 << z);
+    static double taille(double z) { return 256.0 * std::pow(2.0, z); }
+    static double mondeX(double lon, double z) {
+        return (lon + 180.0) / 360.0 * taille(z);
     }
-    static double mondeY(double lat, int z) {
+    static double mondeY(double lat, double z) {
         const double r = qBound(-85.0511, lat, 85.0511) * PI_ / 180.0;
-        return (1.0 - std::log(std::tan(r) + 1.0 / std::cos(r)) / PI_) / 2.0 * 256.0 * double(1 << z);
+        return (1.0 - std::log(std::tan(r) + 1.0 / std::cos(r)) / PI_) / 2.0 * taille(z);
     }
-    static double lonDepuisX(double x, int z) {
-        return x / (256.0 * double(1 << z)) * 360.0 - 180.0;
+    static double lonDepuisX(double x, double z) {
+        return x / taille(z) * 360.0 - 180.0;
     }
-    static double latDepuisY(double y, int z) {
-        const double n = PI_ * (1.0 - 2.0 * y / (256.0 * double(1 << z)));
+    static double latDepuisY(double y, double z) {
+        const double n = PI_ * (1.0 - 2.0 * y / taille(z));
         return std::atan(std::sinh(n)) * 180.0 / PI_;
     }
     static quint64 cle(int z, int x, int y) {
@@ -422,8 +516,8 @@ class CarteEquipesWidget : public QWidget {
         const QPoint o = origine();
         return QPointF(mondeX(lon, zoom) - o.x(), mondeY(lat, zoom) - o.y());
     }
-    void definirCentrePixels(double cx, double cy, int z) {
-        const double max = 256.0 * double(1 << z);
+    void definirCentrePixels(double cx, double cy, double z) {
+        const double max = taille(z);
         cy = qBound(0.0, cy, max);
         centreLon = lonDepuisX(cx, z);
         centreLat = latDepuisY(cy, z);
@@ -432,20 +526,54 @@ class CarteEquipesWidget : public QWidget {
         definirCentrePixels(mondeX(centreLon, zoom) - dx, mondeY(centreLat, zoom) - dy, zoom);
         update();
     }
-    void zoomerVers(const QPointF &pt, int delta) {
-        const int nouveau = qBound(5, zoom + delta, 18);
-        if (nouveau == zoom) return;
+    // Fixe le zoom (fractionnaire) en gardant le point d'ancrage immobile à l'écran.
+    void appliquerZoom(double z) {
+        zoom = z;
+        definirCentrePixels(mondeX(ancreLon, zoom) - ancreEcran.x() + width() / 2.0,
+                            mondeY(ancreLat, zoom) - ancreEcran.y() + height() / 2.0, zoom);
+    }
+    // Zoom animé (avant ET arrière) : on vise un niveau et on s'y glisse image par image.
+    void zoomerVers(const QPointF &pt, double delta) {
+        const double nouveau = qBound(5.0, zoomCible + delta, 18.0);
+        if (qFuzzyCompare(nouveau, zoomCible)) return;
         const QPoint o = origine();
-        const double lonPt = lonDepuisX(o.x() + pt.x(), zoom);
-        const double latPt = latDepuisY(o.y() + pt.y(), zoom);
-        zoom = nouveau;
+        ancreEcran = pt;
+        ancreLon = lonDepuisX(o.x() + pt.x(), zoom);
+        ancreLat = latDepuisY(o.y() + pt.y(), zoom);
+        zoomCible = nouveau;
         echecs.clear();
-        definirCentrePixels(mondeX(lonPt, zoom) - pt.x() + width() / 2.0,
-                            mondeY(latPt, zoom) - pt.y() + height() / 2.0, zoom);
+        prechargerCible();
+        if (timerZoom && !timerZoom->isActive()) timerZoom->start();
+    }
+    void etapeZoom() {
+        const double ecart = zoomCible - zoom;
+        if (std::abs(ecart) < 0.004) {
+            appliquerZoom(zoomCible);
+            timerZoom->stop();
+        } else {
+            appliquerZoom(zoom + ecart * 0.22);
+        }
         update();
     }
+    // Demande à l'avance les tuiles du niveau visé pour éviter les trous en dézoomant.
+    void prechargerCible() {
+        const int zt = qBound(0, int(std::floor(zoomCible)), 18);
+        const double zc = zoomCible;
+        const double cx = mondeX(ancreLon, zc) - ancreEcran.x() + width() / 2.0;
+        const double cy = mondeY(ancreLat, zc) - ancreEcran.y() + height() / 2.0;
+        const double f = std::pow(2.0, zc - zt);   // pixels écran par pixel de tuile
+        const double x0 = (cx - width() / 2.0) / f, x1 = (cx + width() / 2.0) / f;
+        const double y0 = (cy - height() / 2.0) / f, y1 = (cy + height() / 2.0) / f;
+        const int n = 1 << zt;
+        for (int ty = int(std::floor(y0 / 256.0)); ty <= int(std::floor(y1 / 256.0)); ++ty) {
+            if (ty < 0 || ty >= n) continue;
+            for (int tx = int(std::floor(x0 / 256.0)); tx <= int(std::floor(x1 / 256.0)); ++tx)
+                demanderTuile(zt, ((tx % n) + n) % n, ty);
+        }
+    }
     void allerA(double lat, double lon, int z) {
-        zoom = qBound(5, z, 18);
+        if (timerZoom) timerZoom->stop();
+        zoom = zoomCible = qBound(5, z, 18);
         centreLat = lat;
         centreLon = lon;
         echecs.clear();
@@ -467,7 +595,15 @@ class CarteEquipesWidget : public QWidget {
             if (rep->error() == QNetworkReply::NoError) {
                 QPixmap pm;
                 if (pm.loadFromData(rep->readAll())) {
-                    if (cacheTuiles.size() > 200) cacheTuiles.clear();
+                    if (cacheTuiles.size() > 700) {
+                        // On garde les niveaux proches du zoom courant, on jette le reste.
+                        const int zc = int(std::floor(zoom));
+                        for (auto it2 = cacheTuiles.begin(); it2 != cacheTuiles.end();) {
+                            const int zk = int(it2.key() >> 48);
+                            if (std::abs(zk - zc) > 1) it2 = cacheTuiles.erase(it2); else ++it2;
+                        }
+                        if (cacheTuiles.size() > 700) cacheTuiles.clear();
+                    }
                     cacheTuiles.insert(k, pm);
                     erreursReseau = 0;
                 } else {
@@ -481,7 +617,10 @@ class CarteEquipesWidget : public QWidget {
             update();
         });
     }
-    void dessinerTuile(QPainter &p, int z, int x, int y, const QRect &dest) {
+    void dessinerTuile(QPainter &p, int z, int x, int y, const QRectF &destF) {
+        const QRect dest(int(std::floor(destF.left())), int(std::floor(destF.top())),
+                         int(std::ceil(destF.right())) - int(std::floor(destF.left())),
+                         int(std::ceil(destF.bottom())) - int(std::floor(destF.top())));
         const quint64 k = cle(z, x, y);
         auto it = cacheTuiles.constFind(k);
         if (it != cacheTuiles.constEnd()) {
@@ -500,6 +639,17 @@ class CarteEquipesWidget : public QWidget {
                 return;
             }
         }
+        // Sinon : les 4 tuiles enfants (niveau supérieur) réduites, utile en dézoomant.
+        if (z < 18) {
+            const double moitie = dest.width() / 2.0;
+            for (int dy = 0; dy < 2; ++dy)
+                for (int dx = 0; dx < 2; ++dx) {
+                    auto enfant = cacheTuiles.constFind(cle(z + 1, x * 2 + dx, y * 2 + dy));
+                    if (enfant != cacheTuiles.constEnd())
+                        p.drawPixmap(QRectF(dest.x() + dx * moitie, dest.y() + dy * moitie, moitie, moitie),
+                                     enfant.value(), QRectF(0, 0, 256, 256));
+                }
+        }
     }
 
     // ---- Équipes / marqueurs ----
@@ -513,29 +663,31 @@ class CarteEquipesWidget : public QWidget {
         const QString f = comboStatut->currentData().toString();
         return eq.statut.compare(f, Qt::CaseInsensitive) == 0;
     }
+    // Les équipes accueillies sur le lieu d'une compétition (filtre de statut appliqué).
+    QList<int> equipesDuLieu(int idCompetition) const {
+        QList<int> res;
+        for (int i = 0; i < equipes.size(); ++i)
+            if (equipes[i].idCompetition == idCompetition && passeFiltre(equipes[i])) res.append(i);
+        return res;
+    }
+    // Un marqueur par compétition localisée (lieu d'accueil des équipes).
     QList<Marqueur> marqueurs() const {
         QList<Marqueur> res;
         QHash<QString, int> compteur;
-        for (int i = 0; i < equipes.size(); ++i) {
-            const Equipe &eq = equipes[i];
-            const QString ville = eq.ville.trimmed();
-            for (const auto &v : villesTunisie) {
-                if (v.first.compare(ville, Qt::CaseInsensitive) != 0) continue;
-                // Plusieurs équipes d'une même ville ont les mêmes coordonnées : on les répartit
-                // en spirale autour du centre-ville pour qu'elles restent toutes visibles.
-                const int n = compteur[v.first.toLower()]++;
-                if (!passeFiltre(eq)) break;
-                double lat = v.second.first;
-                double lon = v.second.second;
-                if (n > 0) {
-                    const double angle = n * 2.39996323;
-                    const double rayon = 0.006 * std::sqrt(double(n));
-                    lat += rayon * std::sin(angle);
-                    lon += rayon * std::cos(angle) / std::cos(lat * PI_ / 180.0);
-                }
-                res.append({versEcran(lat, lon), i, couleurStatut(eq.statut)});
-                break;
+        for (int i = 0; i < lieux.size(); ++i) {
+            const LieuCompetition &l = lieux[i];
+            if (!l.localisee) continue;
+            double lat = l.lat, lon = l.lon;
+            // Deux compétitions au même endroit : on les décale légèrement pour rester cliquables.
+            const QString cleCoord = QString::number(lat, 'f', 4) + "," + QString::number(lon, 'f', 4);
+            const int n = compteur[cleCoord]++;
+            if (n > 0) {
+                const double angle = n * 2.39996323;
+                const double rayon = 0.004 * std::sqrt(double(n));
+                lat += rayon * std::sin(angle);
+                lon += rayon * std::cos(angle) / std::cos(lat * PI_ / 180.0);
             }
+            res.append({versEcran(lat, lon), i, QColor("#7C3AED")});
         }
         return res;
     }
@@ -568,8 +720,13 @@ class CarteEquipesWidget : public QWidget {
         p.drawEllipse(centre, r * 0.38, r * 0.38);
     }
     void dessinerPopup(QPainter &p, const Marqueur &m) {
-        const Equipe &eq = equipes[m.index];
-        const int w = 250, pad = 12, hauteur = 138;
+        const LieuCompetition &l = lieux[m.index];
+        const QList<int> eqs = equipesDuLieu(l.id);
+        const int maxAffichees = 5;
+        const int nbAff = qMin(maxAffichees, int(eqs.size()));
+        const int w = 280, pad = 12;
+        const int hauteur = pad * 2 + 24 + 17 * 3 + 10 + 18 + nbAff * 16 + (eqs.size() > maxAffichees ? 16 : 0)
+                            + (eqs.isEmpty() ? 16 : 0);
         const qreal r = rayonPin(true);
         qreal x = qBound(8.0, m.position.x() - w / 2.0, double(width() - w - 8));
         qreal y = m.position.y() - 3 * r - 10 - hauteur;
@@ -583,7 +740,6 @@ class CarteEquipesWidget : public QWidget {
         p.setPen(QPen(QColor("#CBD5E1"), 1));
         p.setBrush(Qt::white);
         p.drawRoundedRect(rectPopup, 10, 10);
-        // Petite flèche vers le marqueur.
         const qreal ax = qBound(x + 16, m.position.x(), x + w - 16);
         QPolygonF fleche;
         if (dessus)
@@ -594,7 +750,6 @@ class CarteEquipesWidget : public QWidget {
         p.setBrush(Qt::white);
         p.drawPolygon(fleche);
 
-        // Bouton fermer.
         rectFermer = QRectF(x + w - 28, y + 6, 22, 22);
         p.setPen(QColor("#64748B"));
         p.setFont(QFont("Segoe UI", 12, QFont::Bold));
@@ -607,29 +762,47 @@ class CarteEquipesWidget : public QWidget {
         p.setFont(titre);
         p.setPen(QColor("#0F172A"));
         p.drawText(QRectF(x + pad, ty, largeurTexte - 22, 20), Qt::AlignLeft | Qt::AlignVCenter,
-                   QFontMetrics(titre).elidedText(eq.nom, Qt::ElideRight, largeurTexte - 24));
-        ty += 24;
-        // Statut avec pastille de couleur.
-        p.setPen(Qt::NoPen);
-        p.setBrush(m.couleur);
-        p.drawEllipse(QPointF(x + pad + 5, ty + 9), 5, 5);
-        p.setFont(QFont("Segoe UI", 9, QFont::DemiBold));
-        p.setPen(m.couleur.darker(115));
-        p.drawText(QRectF(x + pad + 16, ty, largeurTexte - 16, 18), Qt::AlignLeft | Qt::AlignVCenter, eq.statut);
+                   QFontMetrics(titre).elidedText(QString::fromUtf8("🏆 ") + l.nom, Qt::ElideRight, largeurTexte - 24));
         ty += 24;
         p.setFont(corps);
         p.setPen(QColor("#334155"));
         const QFontMetrics fm(corps);
         const QStringList lignes = {
-            "Ville : " + eq.ville,
-            QString::fromUtf8("Compétition : ") + eq.competition,
-            "Chef : " + (eq.chef.isEmpty() ? QString::fromUtf8("—") : eq.chef),
-            "Membres : " + eq.membres
+            QString::fromUtf8("Adresse : ") + (l.adresse.isEmpty() ? QString::fromUtf8("non renseignée") : l.adresse),
+            "Ville : " + (l.ville.isEmpty() ? QString::fromUtf8("—") : l.ville),
+            QString::fromUtf8("Lieu d'accueil de %1 équipe(s)").arg(eqs.size())
         };
-        for (const QString &l : lignes) {
+        for (const QString &t : lignes) {
             p.drawText(QRectF(x + pad, ty, largeurTexte, 17), Qt::AlignLeft | Qt::AlignVCenter,
-                       fm.elidedText(l, Qt::ElideRight, largeurTexte));
+                       fm.elidedText(t, Qt::ElideRight, largeurTexte));
             ty += 17;
+        }
+        ty += 10;
+        p.setFont(QFont("Segoe UI", 9, QFont::DemiBold));
+        p.setPen(QColor("#6D28D9"));
+        p.drawText(QRectF(x + pad, ty, largeurTexte, 18), Qt::AlignLeft | Qt::AlignVCenter,
+                   QString::fromUtf8("Équipes accueillies :"));
+        ty += 18;
+        p.setFont(QFont("Segoe UI", 8));
+        if (eqs.isEmpty()) {
+            p.setPen(QColor("#64748B"));
+            p.drawText(QRectF(x + pad, ty, largeurTexte, 16), Qt::AlignLeft | Qt::AlignVCenter,
+                       QString::fromUtf8("Aucune équipe inscrite"));
+        }
+        for (int k = 0; k < nbAff; ++k) {
+            const Equipe &eq = equipes[eqs[k]];
+            p.setPen(Qt::NoPen);
+            p.setBrush(couleurStatut(eq.statut));
+            p.drawEllipse(QPointF(x + pad + 4, ty + 8), 4, 4);
+            p.setPen(QColor("#334155"));
+            p.drawText(QRectF(x + pad + 14, ty, largeurTexte - 14, 16), Qt::AlignLeft | Qt::AlignVCenter,
+                       QFontMetrics(p.font()).elidedText(eq.nom + " (" + eq.membres + ")", Qt::ElideRight, largeurTexte - 14));
+            ty += 16;
+        }
+        if (eqs.size() > maxAffichees) {
+            p.setPen(QColor("#64748B"));
+            p.drawText(QRectF(x + pad + 14, ty, largeurTexte - 14, 16), Qt::AlignLeft | Qt::AlignVCenter,
+                       QString::fromUtf8("+ %1 autre(s)").arg(eqs.size() - maxAffichees));
         }
     }
 
@@ -648,9 +821,9 @@ class CarteEquipesWidget : public QWidget {
         }
         const auto ms = marqueurs();
         for (int i = ms.size() - 1; i >= 0; --i) {
-            const bool sel = equipes[ms[i].index].idEquipe == idSelectionne;
+            const bool sel = lieux[ms[i].index].id == idSelectionne;
             if (zonePin(ms[i].position, sel).contains(pos)) {
-                idSelectionne = equipes[ms[i].index].idEquipe;
+                idSelectionne = lieux[ms[i].index].id;
                 update();
                 return;
             }
@@ -670,16 +843,18 @@ protected:
 
         // Tuiles visibles.
         const QPoint o = origine();
-        const int n = 1 << zoom;
-        const int tx0 = int(std::floor(o.x() / 256.0));
-        const int tx1 = int(std::floor((o.x() + width()) / 256.0));
-        const int ty0 = int(std::floor(o.y() / 256.0));
-        const int ty1 = int(std::floor((o.y() + height()) / 256.0));
+        const int zt = qBound(0, int(std::floor(zoom + 1e-9)), 18);   // niveau de tuiles
+        const double ts = 256.0 * std::pow(2.0, zoom - zt);          // taille d'une tuile à l'écran
+        const int n = 1 << zt;
+        const int tx0 = int(std::floor(o.x() / ts));
+        const int tx1 = int(std::floor((o.x() + width()) / ts));
+        const int ty0 = int(std::floor(o.y() / ts));
+        const int ty1 = int(std::floor((o.y() + height()) / ts));
         for (int ty = ty0; ty <= ty1; ++ty) {
             if (ty < 0 || ty >= n) continue;
             for (int tx = tx0; tx <= tx1; ++tx) {
                 const int txw = ((tx % n) + n) % n;
-                dessinerTuile(p, zoom, txw, ty, QRect(tx * 256 - o.x(), ty * 256 - o.y(), 256, 256));
+                dessinerTuile(p, zt, txw, ty, QRectF(tx * ts - o.x(), ty * ts - o.y(), ts, ts));
             }
         }
 
@@ -694,25 +869,23 @@ protected:
                        QString::fromUtf8("Connexion Internet requise pour afficher la carte OpenStreetMap"));
         }
 
-        // Marqueurs (le marqueur sélectionné est dessiné en dernier).
+        // Marqueurs des lieux de compétition (le marqueur sélectionné est dessiné en dernier).
         const auto ms = marqueurs();
-        int sel = -1;
-        int nbActives = 0, nbCours = 0, nbIncompletes = 0;
+        int sel = -1, nbAccueillies = 0, sansAdresse = 0;
+        for (const LieuCompetition &l : lieux) if (!l.localisee) ++sansAdresse;
         for (int i = 0; i < ms.size(); ++i) {
-            const Equipe &eq = equipes[ms[i].index];
-            if (eq.statut == "Active") ++nbActives;
-            else if (eq.statut == "En cours") ++nbCours;
-            else ++nbIncompletes;
-            if (eq.idEquipe == idSelectionne) { sel = i; continue; }
+            const LieuCompetition &l = lieux[ms[i].index];
+            nbAccueillies += equipesDuLieu(l.id).size();
+            if (l.id == idSelectionne) { sel = i; continue; }
             dessinerPin(p, ms[i].position, ms[i].couleur, false);
         }
-        if (zoom >= 13) {
+        if (zoom >= 10.9) {
             const QFont f("Segoe UI", 8, QFont::DemiBold);
             p.setFont(f);
             const QFontMetrics fm(f);
             for (int i = 0; i < ms.size(); ++i) {
                 if (i == sel) continue;
-                const QString t = equipes[ms[i].index].nom.left(24);
+                const QString t = lieux[ms[i].index].nom.left(26);
                 const QRectF r(ms[i].position.x() + 12, ms[i].position.y() - 26, fm.horizontalAdvance(t) + 10, 18);
                 p.setPen(Qt::NoPen);
                 p.setBrush(QColor(255, 255, 255, 215));
@@ -727,18 +900,18 @@ protected:
             dessinerPin(p, ms[sel].position, ms[sel].couleur, true);
             dessinerPopup(p, ms[sel]);
         } else if (idSelectionne != -1) {
-            idSelectionne = -1;   // l'équipe sélectionnée n'est plus affichée (filtre / actualisation)
+            idSelectionne = -1;
         }
 
-        // Légende (avec effectifs).
+        // Légende.
         p.setPen(QPen(QColor("#D6E0E8"), 1));
         p.setBrush(QColor(255, 255, 255, 235));
-        const QRectF leg(12, height() - 44, 380, 32);
+        const QRectF leg(12, height() - 44, 560, 32);
         p.drawRoundedRect(leg, 9, 9);
         const QList<QPair<QString, QColor>> legende = {
-            {QString("Active (%1)").arg(nbActives), QColor("#10B981")},
-            {QString("En cours (%1)").arg(nbCours), QColor("#F59E0B")},
-            {QString::fromUtf8("Incomplète (%1)").arg(nbIncompletes), QColor("#EF4444")}};
+            {QString::fromUtf8("Lieux de compétition (%1)").arg(ms.size()), QColor("#7C3AED")},
+            {QString::fromUtf8("Équipes accueillies (%1)").arg(nbAccueillies), QColor("#10B981")},
+            {QString::fromUtf8("Adresse inconnue (%1)").arg(sansAdresse), QColor("#EF4444")}};
         int lx = 26;
         p.setFont(QFont("Segoe UI", 8));
         for (const auto &it : legende) {
@@ -746,8 +919,8 @@ protected:
             p.setBrush(it.second);
             p.drawEllipse(QPointF(lx, leg.center().y()), 5, 5);
             p.setPen(QColor("#334155"));
-            p.drawText(QRectF(lx + 10, leg.top(), 105, leg.height()), Qt::AlignLeft | Qt::AlignVCenter, it.first);
-            lx += 122;
+            p.drawText(QRectF(lx + 10, leg.top(), 170, leg.height()), Qt::AlignLeft | Qt::AlignVCenter, it.first);
+            lx += 182;
         }
 
         // Attribution OpenStreetMap (obligatoire).
@@ -766,13 +939,14 @@ protected:
         placerControles();
     }
     void wheelEvent(QWheelEvent *e) override {
-        cumulMolette += e->angleDelta().y();
-        while (cumulMolette >= 120) { zoomerVers(e->position(), +1); cumulMolette -= 120; }
-        while (cumulMolette <= -120) { zoomerVers(e->position(), -1); cumulMolette += 120; }
+        // Un cran de molette = 1 niveau, appliqué en douceur (animation), molette ou pavé tactile.
+        const double delta = e->angleDelta().y() / 120.0;
+        if (delta != 0.0) zoomerVers(e->position(), delta);
         e->accept();
     }
     void mousePressEvent(QMouseEvent *e) override {
         if (e->button() != Qt::LeftButton) return;
+        if (timerZoom && timerZoom->isActive()) { timerZoom->stop(); zoomCible = zoom; }
         pointPression = dernierPoint = e->position().toPoint();
         deplacement = true;
     }
@@ -788,7 +962,7 @@ protected:
         if (!surCible) {
             const auto ms = marqueurs();
             for (const Marqueur &m : ms) {
-                if (zonePin(m.position, equipes[m.index].idEquipe == idSelectionne).contains(pos)) { surCible = true; break; }
+                if (zonePin(m.position, lieux[m.index].id == idSelectionne).contains(pos)) { surCible = true; break; }
             }
         }
         setCursor(surCible ? Qt::PointingHandCursor : Qt::OpenHandCursor);
@@ -802,16 +976,21 @@ protected:
         if (simpleClic) clic(pos);
     }
     void mouseDoubleClickEvent(QMouseEvent *e) override {
-        zoomerVers(e->position(), +1);
+        zoomerVers(e->position(), +1.0);
     }
 
 public:
     explicit CarteEquipesWidget(const QList<Equipe> &liste, QWidget *parent = nullptr)
         : QWidget(parent), equipes(liste)
     {
+        lieux = chargerLieuxCompetitions();
         setMinimumSize(0, 500);
         setMouseTracking(true);
         setCursor(Qt::OpenHandCursor);
+
+        timerZoom = new QTimer(this);
+        timerZoom->setInterval(16);
+        connect(timerZoom, &QTimer::timeout, this, [this]() { etapeZoom(); });
 
         reseau = new QNetworkAccessManager(this);
         const QString dossierCache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
@@ -861,8 +1040,8 @@ public:
             idSelectionne = -1;
             update();
         });
-        connect(btnPlus, &QPushButton::clicked, this, [this]() { zoomerVers(QPointF(width() / 2.0, height() / 2.0), +1); });
-        connect(btnMoins, &QPushButton::clicked, this, [this]() { zoomerVers(QPointF(width() / 2.0, height() / 2.0), -1); });
+        connect(btnPlus, &QPushButton::clicked, this, [this]() { zoomerVers(QPointF(width() / 2.0, height() / 2.0), +1.0); });
+        connect(btnMoins, &QPushButton::clicked, this, [this]() { zoomerVers(QPointF(width() / 2.0, height() / 2.0), -1.0); });
 
         // Vue initiale : Tunis.
         allerA(36.8065, 10.1815, 12);
@@ -870,11 +1049,14 @@ public:
     }
     void setEquipes(const QList<Equipe> &liste) {
         equipes = liste;
+        lieux = chargerLieuxCompetitions();
         echecs.clear();
         erreursReseau = 0;
         update();
     }
 };
+
+
 } // namespace
 
 GestionEquipes::GestionEquipes(QWidget *parent)
@@ -925,6 +1107,11 @@ GestionEquipes::GestionEquipes(QWidget *parent)
             border: none; border-bottom: 1px solid #E2E8F0; font-weight: bold;
         }
     )");
+    // Porte d'accueil : le port série est partagé avec les autres modules de HackTime,
+    // il n'est ouvert que pendant que la fenêtre « Porte d'accueil » est affichée.
+    porte = new PorteAccueil(this);
+    PorteAccueil::assurerTables();
+    PorteAccueil::genererCodesManquants();
 
     // Toute la page devient défilable verticalement : le tableau, le panneau droit
     // et la carte restent dans la même page, sans fenêtre séparée.
@@ -995,11 +1182,11 @@ GestionEquipes::GestionEquipes(QWidget *parent)
     resizeEvent(nullptr);
 
     // Carte intégrée directement dans la page Gestion des équipes.
-    QLabel *titreCarte = new QLabel("🗺  Répartition géographique des équipes", ui->page);
+    QLabel *titreCarte = new QLabel("🗺  Lieux des compétitions et équipes accueillies", ui->page);
     titreCarte->setObjectName("titreCarteEquipesInline");
     titreCarte->setStyleSheet("font-size:18px;font-weight:800;color:#0F172A;background:transparent;");
 
-    QLabel *sousTitreCarte = new QLabel("Visualisation des équipes selon leur ville d'inscription • Cliquez sur un marqueur pour les détails", ui->page);
+    QLabel *sousTitreCarte = new QLabel("Chaque marqueur est l'adresse d'une compétition : les équipes y sont accueillies • Cliquez sur un marqueur pour les détails", ui->page);
     sousTitreCarte->setObjectName("sousTitreCarteEquipesInline");
     sousTitreCarte->setStyleSheet("font-size:11px;color:#64748B;background:transparent;");
 
@@ -1196,61 +1383,53 @@ double distanceKm(double la1, double lo1, double la2, double lo2)
 }
 } // namespace
 
-void GestionEquipes::ouvrirTeamProximity()
+void GestionEquipes::ouvrirGuideAccueil()
 {
     // Lecture seule depuis Oracle : aucune modification de la base.
     if (!chargerEquipesDepuisOracle()) {
-        QMessageBox::warning(this, "Team Proximity",
+        QMessageBox::warning(this, "Accueil & trajet",
                              "Impossible d'actualiser les données depuis Oracle.\n"
-                             "Vérifiez la connexion avant de lancer l'analyse.");
+                             "Vérifiez la connexion puis réessayez.");
         return;
     }
+    const QList<LieuCompetition> lieux = chargerLieuxCompetitions();
+    QMap<int, LieuCompetition> lieuParId;
+    for (const LieuCompetition &l : lieux) lieuParId.insert(l.id, l);
 
-    struct Paire {
-        int a = 0;
-        int b = 0;
+    struct Ligne {
+        int equipe = 0;
+        bool lieuConnu = false;
+        bool distanceConnue = false;
         double km = 0;
-        int score = 0;
-        bool memeCompetition = false;
-        QString format;
-        QString suggestion;
+        int minutes = 0;
     };
 
-    const int nbEquipes = toutesLesEquipes.size();
-    QVector<double> lats(nbEquipes, 0.0), lons(nbEquipes, 0.0);
-    QVector<bool> localisee(nbEquipes, false);
-    int sansVille = 0;
-    for (int i = 0; i < nbEquipes; ++i) {
-        localisee[i] = coordsVilleEquipe(toutesLesEquipes[i].ville, lats[i], lons[i]);
-        if (!localisee[i]) ++sansVille;
-    }
-
     QDialog dlg(this);
-    dlg.setWindowTitle("Team Proximity");
+    dlg.setWindowTitle("Accueil & trajet");
     dlg.resize(1040, 700);
     QVBoxLayout *root = new QVBoxLayout(&dlg);
     root->setContentsMargins(18, 16, 18, 14);
     root->setSpacing(10);
 
-    QLabel *titre = new QLabel("📍  Team Proximity — équipes proches géographiquement", &dlg);
+    QLabel *titre = new QLabel("🧭  Accueil & trajet — rejoindre le lieu de la compétition", &dlg);
     titre->setStyleSheet("font-size:18px;font-weight:800;color:#0F172A;");
     root->addWidget(titre);
     QLabel *sousTitre = new QLabel(
-        "Découvrez les équipes proches les unes des autres et obtenez des suggestions de collaboration ou de rencontre.", &dlg);
+        "Chaque équipe est accueillie à l'adresse de sa compétition. Consultez la distance, le temps de trajet "
+        "estimé et envoyez une convocation avec l'adresse du lieu.", &dlg);
     sousTitre->setStyleSheet("font-size:12px;color:#64748B;");
     sousTitre->setWordWrap(true);
     root->addWidget(sousTitre);
 
     QHBoxLayout *filtres = new QHBoxLayout;
-    filtres->addWidget(new QLabel("Rayon maximum :", &dlg));
-    QSpinBox *spinRayon = new QSpinBox(&dlg);
-    spinRayon->setRange(1, 400);
-    spinRayon->setValue(30);
-    spinRayon->setSuffix(" km");
-    filtres->addWidget(spinRayon);
-    QCheckBox *checkCompetition = new QCheckBox("Même compétition uniquement", &dlg);
+    filtres->addWidget(new QLabel("Compétition :", &dlg));
+    QComboBox *comboComp = new QComboBox(&dlg);
+    comboComp->addItem("Toutes", 0);
+    for (const LieuCompetition &l : lieux) comboComp->addItem(l.nom, l.id);
+    filtres->addWidget(comboComp);
+    QCheckBox *checkLoin = new QCheckBox("Seulement les trajets > 50 km", &dlg);
     filtres->addSpacing(16);
-    filtres->addWidget(checkCompetition);
+    filtres->addWidget(checkLoin);
     filtres->addStretch();
     root->addLayout(filtres);
 
@@ -1260,30 +1439,29 @@ void GestionEquipes::ouvrirTeamProximity()
 
     QTableWidget *table = new QTableWidget(&dlg);
     table->setColumnCount(6);
-    table->setHorizontalHeaderLabels({"Équipe A", "Équipe B", "Distance", "Format proposé", "Suggestion", "Score"});
+    table->setHorizontalHeaderLabels({"Équipe", "Départ", "Compétition & adresse d'accueil", "Distance", "Trajet estimé", "Statut"});
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setSelectionMode(QAbstractItemView::SingleSelection);
     table->setAlternatingRowColors(true);
     table->verticalHeader()->setVisible(false);
-    table->horizontalHeader()->setStretchLastSection(false);
     table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
-    table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
     table->horizontalHeader()->setSectionResizeMode(5, QHeaderView::ResizeToContents);
     root->addWidget(table, 3);
 
-    QLabel *lblMessage = new QLabel("✉  Message de proposition (modifiable) :", &dlg);
+    QLabel *lblMessage = new QLabel("✉  Convocation à envoyer à l'équipe (modifiable) :", &dlg);
     lblMessage->setStyleSheet("font-weight:700;color:#334155;");
     root->addWidget(lblMessage);
     QTextEdit *detail = new QTextEdit(&dlg);
-    detail->setPlaceholderText("Sélectionnez une paire d'équipes pour générer un message de proposition.");
+    detail->setPlaceholderText("Sélectionnez une équipe pour générer sa convocation.");
     root->addWidget(detail, 2);
 
     QHBoxLayout *bas = new QHBoxLayout;
-    QPushButton *btnCopier = new QPushButton("📋  Copier le message", &dlg);
+    QPushButton *btnCopier = new QPushButton("📋  Copier la convocation", &dlg);
     btnCopier->setStyleSheet("QPushButton{background:#0F766E;color:white;border:0;border-radius:8px;"
                              "font-weight:700;padding:8px 16px;}QPushButton:hover{background:#115E59;}");
     QPushButton *btnFermer = new QPushButton("Fermer", &dlg);
@@ -1293,135 +1471,333 @@ void GestionEquipes::ouvrirTeamProximity()
     root->addLayout(bas);
     connect(btnFermer, &QPushButton::clicked, &dlg, &QDialog::accept);
 
-    QList<Paire> paires;
+    QList<Ligne> lignes;
 
-    auto calculer = [&](double rayon, bool memeCompetitionSeulement) {
-        QList<Paire> res;
-        for (int i = 0; i < nbEquipes; ++i) {
-            if (!localisee[i]) continue;
-            for (int j = i + 1; j < nbEquipes; ++j) {
-                if (!localisee[j]) continue;
-                const Equipe &A = toutesLesEquipes[i];
-                const Equipe &B = toutesLesEquipes[j];
-                const double km = distanceKm(lats[i], lons[i], lats[j], lons[j]);
-                if (km > rayon) continue;
-                const bool meme = A.idCompetition != 0 && A.idCompetition == B.idCompetition;
-                if (memeCompetitionSeulement && !meme) continue;
-                const bool aInc = A.statut == QString::fromUtf8("Incomplète");
-                const bool bInc = B.statut == QString::fromUtf8("Incomplète");
+    auto formatDuree = [](int minutes) {
+        if (minutes < 60) return QString("%1 min").arg(minutes);
+        return QString("%1 h %2").arg(minutes / 60).arg(minutes % 60, 2, 10, QChar('0'));
+    };
 
-                Paire p;
-                p.a = i;
-                p.b = j;
-                p.km = km;
-                p.memeCompetition = meme;
-                if (km < 0.5)
-                    p.format = "Rencontre en présentiel à " + A.ville;
-                else if (km <= 30.0)
-                    p.format = QString("Rencontre en présentiel à mi-chemin (≈ %1 km chacun)").arg(km / 2.0, 0, 'f', 0);
-                else
-                    p.format = QString("Visioconférence ou rencontre à mi-chemin (%1 km)").arg(km, 0, 'f', 0);
-
-                if (meme)
-                    p.suggestion = "Collaboration : même compétition (" + A.competition + "), préparer le projet ensemble";
-                else
-                    p.suggestion = "Échange d'expérience entre " + A.competition + " et " + B.competition;
-                if (aInc && bInc)
-                    p.suggestion += " • Soutien mutuel : les deux équipes sont incomplètes, partagez vos profils";
-                else if (aInc || bInc)
-                    p.suggestion += QString(" • Soutien : %1 est incomplète, échange de profils / recrutement")
-                                        .arg(aInc ? A.nom : B.nom);
-
-                const double proximite = rayon > 0 ? qMax(0.0, 1.0 - km / rayon) : 0.0;
-                p.score = qBound(0, int(60.0 * proximite + (meme ? 25 : 0) + ((aInc || bInc) ? 15 : 0)), 100);
-                res.append(p);
+    auto calculer = [&]() {
+        QList<Ligne> res;
+        const int filtre = comboComp->currentData().toInt();
+        for (int i = 0; i < toutesLesEquipes.size(); ++i) {
+            const Equipe &e = toutesLesEquipes[i];
+            if (filtre != 0 && e.idCompetition != filtre) continue;
+            Ligne l;
+            l.equipe = i;
+            const auto it = lieuParId.constFind(e.idCompetition);
+            l.lieuConnu = (it != lieuParId.constEnd()) && it->localisee;
+            double la = 0, lo = 0;
+            if (l.lieuConnu && coordsVilleEquipe(e.ville, la, lo)) {
+                l.distanceConnue = true;
+                // Distance à vol d'oiseau, corrigée par un facteur routier de 1,3 ; vitesse moyenne 70 km/h.
+                l.km = distanceKm(la, lo, it->lat, it->lon);
+                l.minutes = int(l.km * 1.3 / 70.0 * 60.0) + (l.km < 3.0 ? 10 : 0);
             }
+            if (checkLoin->isChecked() && !(l.distanceConnue && l.km > 50.0)) continue;
+            res.append(l);
         }
-        std::sort(res.begin(), res.end(), [](const Paire &x, const Paire &y) {
-            if (x.score != y.score) return x.score > y.score;
-            return x.km < y.km;
+        std::sort(res.begin(), res.end(), [](const Ligne &x, const Ligne &y) {
+            if (x.distanceConnue != y.distanceConnue) return x.distanceConnue;
+            return x.km > y.km;
         });
         return res;
     };
 
-    auto messageProposition = [&](const Paire &p) {
-        const Equipe &A = toutesLesEquipes[p.a];
-        const Equipe &B = toutesLesEquipes[p.b];
-        QString objectif = p.memeCompetition
-            ? QString("préparer ensemble la compétition « %1 » et nous entraider").arg(A.competition)
-            : QString("échanger nos expériences (%1 / %2) et nous entraider").arg(A.competition, B.competition);
+    auto convocation = [&](const Ligne &l) {
+        const Equipe &e = toutesLesEquipes[l.equipe];
+        const auto it = lieuParId.constFind(e.idCompetition);
+        QString lieuTxt = QString::fromUtf8("(adresse à confirmer)");
+        QString dateTxt;
+        QString nomComp = e.competition;
+        if (it != lieuParId.constEnd()) {
+            nomComp = it->nom;
+            QStringList parts;
+            if (!it->adresse.isEmpty()) parts << it->adresse;
+            if (!it->ville.isEmpty() && !it->adresse.contains(it->ville, Qt::CaseInsensitive)) parts << it->ville;
+            if (!parts.isEmpty()) lieuTxt = parts.join(", ");
+            if (!it->date.isEmpty()) dateTxt = "\nDate : " + it->date;
+        }
+        QString trajet;
+        if (l.distanceConnue)
+            trajet = QString("\n\nDepuis %1, le lieu se trouve à environ %2 km (trajet estimé : %3). "
+                             "Prévoyez votre départ en conséquence.")
+                         .arg(e.ville).arg(l.km, 0, 'f', 0).arg(formatDuree(l.minutes));
         return QString("Bonjour équipe %1,\n\n"
-                       "Nous sommes l'équipe %2 (%3). Nos deux équipes sont proches géographiquement "
-                       "(%4 km environ).\n\n"
-                       "Nous vous proposons : %5, afin de %6.\n\n"
-                       "Seriez-vous disponibles cette semaine pour en discuter ?\n\n"
-                       "Cordialement,\nL'équipe %2")
-            .arg(B.nom, A.nom, A.ville)
-            .arg(p.km, 0, 'f', 0)
-            .arg(p.format.left(1).toLower() + p.format.mid(1), objectif);
+                       "Votre équipe est inscrite à la compétition « %2 ». Vous serez accueillis au lieu suivant :\n\n"
+                       "Lieu : %3%4%5\n\n"
+                       "Merci de vous présenter avec votre badge à l'accueil. "
+                       "En cas d'empêchement, prévenez-nous au plus vite.\n\n"
+                       "Cordialement,\nL'organisation HackTime")
+            .arg(e.nom, nomComp, lieuTxt, dateTxt, trajet);
     };
 
     auto afficherSelection = [&](int row) {
-        if (row < 0 || row >= paires.size()) {
-            detail->clear();
-            return;
-        }
-        detail->setPlainText(messageProposition(paires[row]));
+        if (row < 0 || row >= lignes.size()) { detail->clear(); return; }
+        detail->setPlainText(convocation(lignes[row]));
     };
 
     auto remplir = [&]() {
-        paires = calculer(spinRayon->value(), checkCompetition->isChecked());
+        lignes = calculer();
         table->setRowCount(0);
-        table->setRowCount(paires.size());
-        QSet<int> concernees;
-        for (int r = 0; r < paires.size(); ++r) {
-            const Paire &p = paires[r];
-            concernees.insert(p.a);
-            concernees.insert(p.b);
+        table->setRowCount(lignes.size());
+        int sansLieu = 0, loin = 0;
+        for (int r = 0; r < lignes.size(); ++r) {
+            const Ligne &l = lignes[r];
+            const Equipe &e = toutesLesEquipes[l.equipe];
+            const auto it = lieuParId.constFind(e.idCompetition);
+            QString lieuTxt = e.competition;
+            if (it != lieuParId.constEnd()) {
+                lieuTxt = it->nom;
+                if (!it->adresse.isEmpty()) lieuTxt += " — " + it->adresse;
+                else if (!it->ville.isEmpty()) lieuTxt += " — " + it->ville;
+                else lieuTxt += QString::fromUtf8(" — adresse non renseignée");
+            }
+            if (!l.lieuConnu) ++sansLieu;
+            if (l.distanceConnue && l.km > 50.0) ++loin;
             const QStringList textes = {
-                toutesLesEquipes[p.a].nom + " (" + toutesLesEquipes[p.a].ville + ")",
-                toutesLesEquipes[p.b].nom + " (" + toutesLesEquipes[p.b].ville + ")",
-                p.km < 0.5 ? QString("Même ville") : QString("%1 km").arg(p.km, 0, 'f', 1),
-                p.format,
-                p.suggestion,
-                QString("%1 %").arg(p.score)
+                e.nom,
+                e.ville.isEmpty() ? "-" : e.ville,
+                lieuTxt,
+                l.distanceConnue ? (l.km < 1.0 ? QString("< 1 km") : QString("%1 km").arg(l.km, 0, 'f', 0)) : "-",
+                l.distanceConnue ? formatDuree(l.minutes) : "-",
+                e.statut
             };
             for (int c = 0; c < textes.size(); ++c) {
-                QTableWidgetItem *it = new QTableWidgetItem(textes[c]);
-                it->setToolTip(textes[c]);
-                if (c == 2 || c == 5) it->setTextAlignment(Qt::AlignCenter);
-                table->setItem(r, c, it);
+                QTableWidgetItem *item = new QTableWidgetItem(textes[c]);
+                item->setToolTip(textes[c]);
+                if (c == 3 || c == 4) item->setTextAlignment(Qt::AlignCenter);
+                table->setItem(r, c, item);
             }
         }
         table->resizeRowsToContents();
-        QString txt;
-        if (paires.isEmpty())
-            txt = QString("Aucune paire d'équipes dans un rayon de %1 km. Augmentez le rayon.").arg(spinRayon->value());
-        else
-            txt = QString("%1 paire(s) trouvée(s) • %2 équipe(s) concernée(s) sur %3")
-                      .arg(paires.size()).arg(concernees.size()).arg(nbEquipes);
-        if (sansVille > 0)
-            txt += QString(" • %1 équipe(s) sans ville reconnue ignorée(s)").arg(sansVille);
+        QString txt = QString("%1 équipe(s) • %2 avec un trajet > 50 km").arg(lignes.size()).arg(loin);
+        if (sansLieu > 0)
+            txt += QString(" • %1 sans adresse de compétition (distance non calculée)").arg(sansLieu);
         resume->setText(txt);
-        if (!paires.isEmpty()) table->setCurrentCell(0, 0);
-        afficherSelection(paires.isEmpty() ? -1 : 0);
-        btnCopier->setText("📋  Copier le message");
+        if (!lignes.isEmpty()) table->setCurrentCell(0, 0);
+        afficherSelection(lignes.isEmpty() ? -1 : 0);
+        btnCopier->setText("📋  Copier la convocation");
     };
 
-    connect(spinRayon, QOverload<int>::of(&QSpinBox::valueChanged), &dlg, [&](int) { remplir(); });
-    connect(checkCompetition, &QCheckBox::toggled, &dlg, [&](bool) { remplir(); });
+    connect(comboComp, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [&](int) { remplir(); });
+    connect(checkLoin, &QCheckBox::toggled, &dlg, [&](bool) { remplir(); });
     connect(table, &QTableWidget::currentCellChanged, &dlg, [&](int row, int, int, int) {
         afficherSelection(row);
-        btnCopier->setText("📋  Copier le message");
+        btnCopier->setText("📋  Copier la convocation");
     });
     connect(btnCopier, &QPushButton::clicked, &dlg, [&]() {
         if (detail->toPlainText().trimmed().isEmpty()) return;
         QGuiApplication::clipboard()->setText(detail->toPlainText());
-        btnCopier->setText("✔  Message copié");
+        btnCopier->setText("✔  Convocation copiée");
     });
 
     remplir();
     dlg.exec();
+}
+
+void GestionEquipes::ouvrirPorteAccueil()
+{
+    // Scénario Arduino : le participant tape son code sur le clavier, Qt vérifie dans Oracle, le moteur ouvre la porte.
+    if (!porte) porte = new PorteAccueil(this);
+    emit portSerieDemande();   // HackTime libère le port de sa borne
+    porte->connecter();
+    PorteAccueil::assurerTables();
+    PorteAccueil::genererCodesManquants();
+
+    QDialog dlg(this);
+    dlg.setWindowTitle("Porte d'accueil");
+    dlg.resize(820, 600);
+    QVBoxLayout *root = new QVBoxLayout(&dlg);
+    root->setContentsMargins(18, 16, 18, 14);
+    root->setSpacing(10);
+
+    QLabel *titre = new QLabel("🚪  Porte d'accueil — accès par code personnel", &dlg);
+    titre->setStyleSheet("font-size:18px;font-weight:800;color:#0F172A;");
+    root->addWidget(titre);
+    QLabel *info = new QLabel(
+        "Chaque participant possède un code à 6 chiffres. Il le tape sur le clavier de la borne puis « # » : "
+        "Qt vérifie le code dans Oracle, l'inscrit dans le journal et commande le moteur qui ouvre la porte. "
+        "Un code inconnu laisse la porte fermée.", &dlg);
+    info->setStyleSheet("font-size:12px;color:#64748B;");
+    info->setWordWrap(true);
+    root->addWidget(info);
+
+    QLabel *etat = new QLabel(&dlg);
+    root->addWidget(etat);
+    auto majEtat = [&]() {
+        const bool ok = porte->estConnecte();
+        etat->setText((ok ? "● " : "○ ") + porte->etat());
+        etat->setStyleSheet(QString("font-size:12px;font-weight:600;color:%1;").arg(ok ? "#15803D" : "#94A3B8"));
+    };
+    majEtat();
+
+    // Dernier message brut reçu de la carte : montre si le clavier envoie bien « K|123456 »
+    QLabel *dernierMessage = new QLabel("Dernier message de la carte : aucun", &dlg);
+    dernierMessage->setStyleSheet("font-size:12px;color:#64748B;");
+    root->addWidget(dernierMessage);
+    connect(porte, &PorteAccueil::ligneRecue, &dlg, [&](const QString &ligne) {
+        if (!ligne.startsWith("D|"))                 // les « D| » (saisie en direct) sont affichés ailleurs
+            dernierMessage->setText("Dernier message de la carte : " + ligne);
+    });
+
+    // Saisie manuelle : permet de tester sans clavier branché
+    QHBoxLayout *saisie = new QHBoxLayout;
+    saisie->addWidget(new QLabel("Tester un code :", &dlg));
+    QLineEdit *champCode = new QLineEdit(&dlg);
+    champCode->setPlaceholderText("123456");
+    champCode->setMaxLength(6);
+    champCode->setValidator(new QRegularExpressionValidator(QRegularExpression("^[0-9]{0,6}$"), champCode));
+    champCode->setMaximumWidth(140);
+    QPushButton *btnVerifier = new QPushButton("✅  Vérifier le code", &dlg);
+    btnVerifier->setStyleSheet("QPushButton{background:#16A34A;color:white;border:0;border-radius:8px;"
+                               "font-weight:700;padding:8px 14px;}QPushButton:hover{background:#15803D;}");
+    saisie->addWidget(champCode);
+    saisie->addWidget(btnVerifier);
+    saisie->addStretch();
+    root->addLayout(saisie);
+
+    QLabel *resultat = new QLabel("En attente d'un code (clavier ou test manuel).", &dlg);
+    resultat->setWordWrap(true);
+    resultat->setMinimumHeight(40);
+    resultat->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    resultat->setStyleSheet("font-size:12px;color:#64748B;");
+    root->addWidget(resultat);
+
+    QLabel *titreJournal = new QLabel("Dernières entrées", &dlg);
+    titreJournal->setStyleSheet("font-weight:700;color:#334155;");
+    root->addWidget(titreJournal);
+
+    QTableWidget *table = new QTableWidget(&dlg);
+    table->setColumnCount(4);
+    table->setHorizontalHeaderLabels({"Heure", "Participant", "Équipe", "Résultat"});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setAlternatingRowColors(true);
+    table->verticalHeader()->setVisible(false);
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    root->addWidget(table, 1);
+
+    auto rafraichir = [&]() {
+        const QList<QStringList> lignes = PorteAccueil::dernieresEntrees(15);
+        table->setRowCount(lignes.size());
+        for (int r = 0; r < lignes.size(); ++r)
+            for (int c = 0; c < 4; ++c)
+                table->setItem(r, c, new QTableWidgetItem(lignes[r][c]));
+    };
+    rafraichir();
+
+    auto afficher = [&](const PorteAccueil::Resultat &r) {
+        resultat->setText(r.message);
+        resultat->setStyleSheet(QString("font-size:12px;font-weight:700;color:%1;")
+                                    .arg(r.autorise ? "#15803D" : "#B91C1C"));
+    };
+    // Un code tapé sur le clavier de la borne arrive ici automatiquement.
+    connect(porte, &PorteAccueil::codeTraite, &dlg, [&](const PorteAccueil::Resultat &r) {
+        afficher(r);
+        rafraichir();
+    });
+
+    auto verifierSaisie = [&]() {
+        if (champCode->text().isEmpty()) return;
+        porte->traiterCode(champCode->text());      // le résultat s'affiche via le signal codeTraite
+        champCode->clear();
+        majEtat();
+    };
+    // Les chiffres tapés sur le clavier de la borne apparaissent en direct dans ce champ.
+    connect(porte, &PorteAccueil::saisieClavier, &dlg, [&](const QString &chiffres) {
+        champCode->setText(chiffres);
+    });
+    connect(btnVerifier, &QPushButton::clicked, &dlg, verifierSaisie);
+    connect(champCode, &QLineEdit::returnPressed, &dlg, verifierSaisie);
+
+    // Liste des codes (à remettre aux participants) + export
+    QPushButton *btnCodes = new QPushButton("🔑  Codes d'accès des participants", &dlg);
+    QPushButton *btnReco = new QPushButton("Reconnecter", &dlg);
+    QPushButton *btnFermer = new QPushButton("Fermer", &dlg);
+    QHBoxLayout *bas = new QHBoxLayout;
+    bas->addWidget(btnCodes);
+    bas->addWidget(btnReco);
+    bas->addStretch();
+    bas->addWidget(btnFermer);
+    root->addLayout(bas);
+
+    connect(btnFermer, &QPushButton::clicked, &dlg, &QDialog::accept);
+    connect(btnReco, &QPushButton::clicked, &dlg, [&]() { porte->connecter(); majEtat(); });
+    connect(btnCodes, &QPushButton::clicked, &dlg, [&]() {
+        QDialog dc(&dlg);
+        dc.setWindowTitle("Codes d'accès");
+        dc.resize(620, 520);
+        QVBoxLayout *l = new QVBoxLayout(&dc);
+        QLabel *t = new QLabel("🔑  Codes d'accès des participants", &dc);
+        t->setStyleSheet("font-size:16px;font-weight:800;color:#0F172A;");
+        l->addWidget(t);
+        QLabel *n = new QLabel("Chaque code est unique. Il figure aussi sur le badge PDF du participant.", &dc);
+        n->setStyleSheet("font-size:12px;color:#64748B;");
+        l->addWidget(n);
+
+        QTableWidget *tc = new QTableWidget(&dc);
+        tc->setColumnCount(3);
+        tc->setHorizontalHeaderLabels({"Participant", "Équipe", "Code"});
+        tc->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        tc->setAlternatingRowColors(true);
+        tc->verticalHeader()->setVisible(false);
+        tc->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        tc->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+        tc->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        l->addWidget(tc, 1);
+
+        QList<QStringList> codes;
+        auto charger = [&]() {
+            codes = PorteAccueil::listerCodes();
+            tc->setRowCount(codes.size());
+            for (int r = 0; r < codes.size(); ++r)
+                for (int c = 0; c < 3; ++c)
+                    tc->setItem(r, c, new QTableWidgetItem(codes[r][c]));
+        };
+        charger();
+
+        QHBoxLayout *b = new QHBoxLayout;
+        QPushButton *btnGen = new QPushButton("Générer les codes manquants", &dc);
+        QPushButton *btnCsv = new QPushButton("Exporter en CSV", &dc);
+        QPushButton *btnOk = new QPushButton("Fermer", &dc);
+        b->addWidget(btnGen);
+        b->addWidget(btnCsv);
+        b->addStretch();
+        b->addWidget(btnOk);
+        l->addLayout(b);
+
+        connect(btnOk, &QPushButton::clicked, &dc, &QDialog::accept);
+        connect(btnGen, &QPushButton::clicked, &dc, [&]() {
+            const int crees = PorteAccueil::genererCodesManquants();
+            charger();
+            QMessageBox::information(&dc, "Codes d'accès", QString("%1 code(s) créé(s).").arg(crees));
+        });
+        connect(btnCsv, &QPushButton::clicked, &dc, [&]() {
+            const QString chemin = QFileDialog::getSaveFileName(&dc, "Exporter les codes", "codes_acces.csv",
+                                                                "Fichiers CSV (*.csv)");
+            if (chemin.isEmpty()) return;
+            QFile f(chemin);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                QMessageBox::warning(&dc, "Codes d'accès", "Impossible d'écrire le fichier.");
+                return;
+            }
+            QString contenu = "Participant;Équipe;Code\n";
+            for (const QStringList &ligne : codes) contenu += ligne.join(';') + "\n";
+            f.write("\xEF\xBB\xBF");                 // BOM UTF-8 : Excel affiche bien les accents
+            f.write(contenu.toUtf8());
+        });
+        dc.exec();
+    });
+
+    dlg.exec();
+
+    porte->deconnecter();
+    emit portSerieLibere();
 }
 
 void GestionEquipes::ouvrirSmartTeamAdvisor()
@@ -1619,7 +1995,62 @@ GestionEquipes::~GestionEquipes()
 
 void GestionEquipes::on_btnStatistiques_clicked()
 {
+    // La fenêtre est créée une seule fois puis réaffichée à chaque clic.
+    if (!dlgStatistiques) {
+        dlgStatistiques = new QDialog(this);
+        dlgStatistiques->setWindowTitle("Statistiques des équipes");
+        dlgStatistiques->setMinimumSize(480, 620);
+        dlgStatistiques->setStyleSheet("QDialog{background:white;}");
+        QWidget *dlgContenu = dlgStatistiques;
+        QVBoxLayout *dlgLayout = new QVBoxLayout(dlgContenu);
+        dlgLayout->setContentsMargins(18, 16, 18, 16);
+        dlgLayout->setSpacing(8);
+        QLabel *titreStats = new QLabel("📊  Statistiques de performance", dlgContenu);
+        titreStats->setStyleSheet("font-size:15px;font-weight:700;color:#1E293B;");
+        dlgLayout->addWidget(titreStats);
+
+        QGridLayout *statsGrid = new QGridLayout;
+        statsGrid->setHorizontalSpacing(6);
+        statsGrid->setVerticalSpacing(4);
+        auto makeStat = [dlgContenu](const QString &caption, const QString &color, QLabel **value) {
+            QFrame *card = new QFrame(dlgContenu);
+            card->setStyleSheet("QFrame{background:#F8FAFC;border:1px solid #E2E8F0;border-radius:6px;}");
+            QVBoxLayout *v = new QVBoxLayout(card);
+            v->setContentsMargins(7,5,7,5);
+            QLabel *t = new QLabel(caption, card);
+            t->setStyleSheet("color:#64748B;font-size:10px;border:0;");
+            *value = new QLabel("0", card);
+            (*value)->setStyleSheet(QString("color:%1;font-size:19px;font-weight:700;border:0;").arg(color));
+            v->addWidget(t); v->addWidget(*value);
+            return card;
+        };
+        QLabel *vTotal=nullptr, *vActives=nullptr, *vCours=nullptr, *vIncompletes=nullptr;
+        statsGrid->addWidget(makeStat("Total équipes", "#2563EB", &vTotal),0,0);
+        statsGrid->addWidget(makeStat("Actives", "#10B981", &vActives),0,1);
+        statsGrid->addWidget(makeStat("En cours", "#F59E0B", &vCours),1,0);
+        statsGrid->addWidget(makeStat("Incomplètes", "#EF4444", &vIncompletes),1,1);
+        dlgLayout->addLayout(statsGrid);
+
+        lblStatTotal = vTotal;
+        lblStatActives = vActives;
+        lblStatCours = vCours;
+        lblStatIncompletes = vIncompletes;
+
+        QLabel *courbeTitre = new QLabel("📈  Évolution des inscriptions", dlgContenu);
+        courbeTitre->setStyleSheet("font-weight:600;color:#334155;");
+        dlgLayout->addWidget(courbeTitre);
+        dlgLayout->addWidget(new CourbeChartWidget(dlgContenu));
+        QLabel *barTitre = new QLabel("📊  État des équipes", dlgContenu);
+        barTitre->setStyleSheet("font-weight:600;color:#334155;");
+        dlgLayout->addWidget(barTitre);
+        dlgLayout->addWidget(new BarChartWidget(0, 0, dlgContenu));
+
+        dlgLayout->addStretch(1);
+    }
     actualiserStatistiques();
+    dlgStatistiques->show();
+    dlgStatistiques->raise();
+    dlgStatistiques->activateWindow();
 }
 
 void GestionEquipes::resizeEvent(QResizeEvent *event)
@@ -1758,7 +2189,7 @@ void GestionEquipes::initialiserPanneauDroit()
     );
     layout->addWidget(ui->btnSmartAdvisor);
 
-    QPushButton *btnProximity = new QPushButton("📍  Team Proximity", contenu);
+    QPushButton *btnProximity = new QPushButton("🧭  Accueil & trajet", contenu);
     btnProximity->setObjectName("btnTeamProximity");
     btnProximity->setMinimumHeight(40);
     btnProximity->setStyleSheet(
@@ -1767,9 +2198,20 @@ void GestionEquipes::initialiserPanneauDroit()
         "QPushButton#btnTeamProximity:hover{background:#FFEDD5;border-color:#FB923C;}"
     );
     layout->addWidget(btnProximity);
-    connect(btnProximity, &QPushButton::clicked, this, &GestionEquipes::ouvrirTeamProximity);
+    connect(btnProximity, &QPushButton::clicked, this, &GestionEquipes::ouvrirGuideAccueil);
 
-    QPushButton *btnRapportPDF = new QPushButton("📄  Générer le rapport PDF", contenu);
+    QPushButton *btnPorte = new QPushButton("🚪  Porte d'accueil (Arduino)", contenu);
+    btnPorte->setObjectName("btnPorteAccueil");
+    btnPorte->setMinimumHeight(40);
+    btnPorte->setStyleSheet(
+        "QPushButton#btnPorteAccueil{background:#F0FDF4;color:#166534;"
+        "border:1px solid #BBF7D0;border-radius:8px;font-weight:700;padding:8px;}"
+        "QPushButton#btnPorteAccueil:hover{background:#DCFCE7;border-color:#4ADE80;}"
+    );
+    layout->addWidget(btnPorte);
+    connect(btnPorte, &QPushButton::clicked, this, &GestionEquipes::ouvrirPorteAccueil);
+
+    QPushButton *btnRapportPDF = new QPushButton("🪪  Générer les badges PDF", contenu);
     btnRapportPDF->setObjectName("btnRapportPDF");
     btnRapportPDF->setMinimumHeight(40);
     btnRapportPDF->setStyleSheet(
@@ -1779,16 +2221,6 @@ void GestionEquipes::initialiserPanneauDroit()
     );
     layout->addWidget(btnRapportPDF);
     connect(btnRapportPDF, &QPushButton::clicked, this, &GestionEquipes::genererRapportPDF);
-
-    QPushButton *btnPorte = new QPushButton("🚪  Porte d'accueil (Arduino)", contenu);
-    btnPorte->setObjectName("btnPorteAccueil");
-    btnPorte->setMinimumHeight(40);
-    btnPorte->setStyleSheet(
-        "QPushButton#btnPorteAccueil{background:#F0FDF4;color:#166534;"
-        "border:1px solid #BBF7D0;border-radius:8px;font-weight:700;padding:8px;}"
-        "QPushButton#btnPorteAccueil:hover{background:#DCFCE7;border-color:#4ADE80;}");
-    layout->addWidget(btnPorte);
-    connect(btnPorte, &QPushButton::clicked, this, &GestionEquipes::ouvrirPorteAccueil);
 
     QLabel *titreAjout = new QLabel("＋  Ajouter une équipe", contenu);
     titreAjout->setStyleSheet("font-size:15px;font-weight:700;color:#1E293B;");
@@ -1816,7 +2248,7 @@ void GestionEquipes::initialiserPanneauDroit()
 
     // Chef et membres : le chef est choisi après l'inscription des participants.
     QLabel *lblChefAjout = new QLabel("👑  Chef : à définir après inscription", contenu);
-    QLabel *lblMembresAjout = new QLabel("👥  Membres : 0 / —", contenu);
+    QLabel *lblMembresAjout = new QLabel("👥  Membres : 0 / 4", contenu);
     QLabel *lblStatutAjout = new QLabel("●  Statut : Incomplète", contenu);
     lblStatutAjout->setObjectName("lblStatutNouvelleEquipe");
     lblChefAjout->setStyleSheet("color:#475569;padding:2px;");
@@ -1829,13 +2261,9 @@ void GestionEquipes::initialiserPanneauDroit()
     // La capacité provient de la compétition choisie (NB_MAX_MEMBRES), sans modifier le schéma.
     connect(comboNouvelleCompetition, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             [this, lblMembresAjout](int index) {
-                if (index < 0) { lblMembresAjout->setText("👥  Membres : 0 / —"); return; }
-                QSqlDatabase db = QSqlDatabase::database();
-                QSqlQuery q(db);
-                q.prepare("SELECT NB_MAX_MEMBRES FROM COMPETITION WHERE ID_COMPETITION = ?");
-                q.addBindValue(comboNouvelleCompetition->currentData());
-                if (q.exec() && q.next())
-                    lblMembresAjout->setText(QString("👥  Membres : 0 / %1").arg(q.value(0).toInt()));
+                Q_UNUSED(index);
+                // Le compteur du formulaire d'ajout reste toujours à 0 / 4.
+                lblMembresAjout->setText("👥  Membres : 0 / 4");
             });
 
     QHBoxLayout *actionsAjout = new QHBoxLayout;
@@ -1850,7 +2278,7 @@ void GestionEquipes::initialiserPanneauDroit()
     connect(btnEffacer, &QPushButton::clicked, this, [this, lblMembresAjout, lblStatutAjout]() {
         editNomEquipe->clear();
         editDateEquipe->setText(QDate::currentDate().toString("dd/MM/yyyy"));
-        lblMembresAjout->setText("👥  Membres : 0 / —");
+        lblMembresAjout->setText("👥  Membres : 0 / 4");
         lblStatutAjout->setText("●  Statut : Incomplète");
         comboNouvelleCompetition->setCurrentIndex(-1);
         comboNouvelleVille->setCurrentIndex(0);
@@ -1861,45 +2289,16 @@ void GestionEquipes::initialiserPanneauDroit()
     separator1->setStyleSheet("color:#E2E8F0;");
     layout->addWidget(separator1);
 
-    QLabel *titreStats = new QLabel("📊  Statistiques de performance", contenu);
-    titreStats->setStyleSheet("font-size:15px;font-weight:700;color:#1E293B;");
-    layout->addWidget(titreStats);
-
-    QGridLayout *statsGrid = new QGridLayout;
-    statsGrid->setHorizontalSpacing(6);
-    statsGrid->setVerticalSpacing(4);
-    auto makeStat = [contenu](const QString &caption, const QString &color, QLabel **value) {
-        QFrame *card = new QFrame(contenu);
-        card->setStyleSheet("QFrame{background:#F8FAFC;border:1px solid #E2E8F0;border-radius:6px;}");
-        QVBoxLayout *v = new QVBoxLayout(card);
-        v->setContentsMargins(7,5,7,5);
-        QLabel *t = new QLabel(caption, card);
-        t->setStyleSheet("color:#64748B;font-size:10px;border:0;");
-        *value = new QLabel("0", card);
-        (*value)->setStyleSheet(QString("color:%1;font-size:19px;font-weight:700;border:0;").arg(color));
-        v->addWidget(t); v->addWidget(*value);
-        return card;
-    };
-    QLabel *vTotal=nullptr, *vActives=nullptr, *vCours=nullptr, *vIncompletes=nullptr;
-    statsGrid->addWidget(makeStat("Total équipes", "#2563EB", &vTotal),0,0);
-    statsGrid->addWidget(makeStat("Actives", "#10B981", &vActives),0,1);
-    statsGrid->addWidget(makeStat("En cours", "#F59E0B", &vCours),1,0);
-    statsGrid->addWidget(makeStat("Incomplètes", "#EF4444", &vIncompletes),1,1);
-    layout->addLayout(statsGrid);
-
-    lblStatTotal = vTotal;
-    lblStatActives = vActives;
-    lblStatCours = vCours;
-    lblStatIncompletes = vIncompletes;
-
-    QLabel *courbeTitre = new QLabel("📈  Évolution des inscriptions", contenu);
-    courbeTitre->setStyleSheet("font-weight:600;color:#334155;");
-    layout->addWidget(courbeTitre);
-    layout->addWidget(new CourbeChartWidget(contenu));
-    QLabel *barTitre = new QLabel("📊  État des équipes", contenu);
-    barTitre->setStyleSheet("font-weight:600;color:#334155;");
-    layout->addWidget(barTitre);
-    layout->addWidget(new BarChartWidget(0, 0, contenu));
+    QPushButton *btnStatsOuvrir = new QPushButton("📊  Statistiques", contenu);
+    btnStatsOuvrir->setObjectName("btnStatsOuvrir");
+    btnStatsOuvrir->setMinimumHeight(40);
+    btnStatsOuvrir->setCursor(Qt::PointingHandCursor);
+    btnStatsOuvrir->setStyleSheet(
+        "QPushButton#btnStatsOuvrir{background:#EFF6FF;color:#1D4ED8;"
+        "border:1px solid #BFDBFE;border-radius:8px;font-weight:700;padding:8px;}"
+        "QPushButton#btnStatsOuvrir:hover{background:#DBEAFE;border-color:#60A5FA;}");
+    layout->addWidget(btnStatsOuvrir);
+    connect(btnStatsOuvrir, &QPushButton::clicked, this, &GestionEquipes::on_btnStatistiques_clicked);
 
     QFrame *separator2 = new QFrame(contenu);
     separator2->setFrameShape(QFrame::HLine);
@@ -1943,17 +2342,18 @@ void GestionEquipes::initialiserPanneauDroit()
 
 void GestionEquipes::actualiserStatistiques()
 {
-    if (!lblStatTotal) return;
     int actives = 0, enCours = 0, incompletes = 0;
     for (const Equipe &e : toutesLesEquipes) {
         if (e.statut == "Active") ++actives;
         else if (e.statut == "En cours") ++enCours;
         else ++incompletes;
     }
-    lblStatTotal->setText(QString::number(toutesLesEquipes.size()));
-    lblStatActives->setText(QString::number(actives));
-    lblStatCours->setText(QString::number(enCours));
-    lblStatIncompletes->setText(QString::number(incompletes));
+    if (lblStatTotal) {
+        lblStatTotal->setText(QString::number(toutesLesEquipes.size()));
+        lblStatActives->setText(QString::number(actives));
+        lblStatCours->setText(QString::number(enCours));
+        lblStatIncompletes->setText(QString::number(incompletes));
+    }
 
     int membresInscrits = 0;
     for (const Equipe &e : toutesLesEquipes)
@@ -1964,13 +2364,13 @@ void GestionEquipes::actualiserStatistiques()
     if (ui->kpiIncompletes) ui->kpiIncompletes->setText(QString::number(incompletes));
 
     if (QWidget *chartWidget =
-        panneauDroit->findChild<QWidget*>("barChartEquipes")) {
+        (dlgStatistiques ? dlgStatistiques->findChild<QWidget*>("barChartEquipes") : nullptr)) {
         auto *chart = static_cast<BarChartWidget*>(chartWidget);
         chart->setData(actives, incompletes);
     }
 
     if (QWidget *courbeWidget =
-        panneauDroit->findChild<QWidget*>("courbeChartEquipes")) {
+        (dlgStatistiques ? dlgStatistiques->findChild<QWidget*>("courbeChartEquipes") : nullptr)) {
         auto *courbe = static_cast<CourbeChartWidget*>(courbeWidget);
 
         QVector<int> values(6, 0);
@@ -2366,17 +2766,8 @@ void GestionEquipes::filtrerEquipes(const QString &text) {
     QList<Equipe> equipesFiltrees;
     for (int i = 0; i < toutesLesEquipes.size(); ++i) {
         const Equipe &eq = toutesLesEquipes.at(i);
-        bool membreTrouve = false;
-        for (const QString &nomMembre : eq.nomsMembres) {
-            if (nomMembre.contains(text, Qt::CaseInsensitive)) {
-                membreTrouve = true;
-                break;
-            }
-        }
-        if (eq.nom.contains(text, Qt::CaseInsensitive) ||
-            eq.chef.contains(text, Qt::CaseInsensitive) ||
-            eq.competition.contains(text, Qt::CaseInsensitive) ||
-            membreTrouve) {
+        // Recherche uniquement sur le nom de l'équipe (majuscules/minuscules indifférentes).
+        if (eq.nom.contains(text.trimmed(), Qt::CaseInsensitive)) {
             equipesFiltrees.append(eq);
         }
     }
@@ -3221,6 +3612,10 @@ void GestionEquipes::ouvrirGestionMembres(int idEquipe, int maxMembres,
             QMessageBox::critical(&form, "Erreur Oracle", q.lastError().text());
             return false;
         }
+        if (!modification) {
+            PorteAccueil::assurerTables();
+            PorteAccueil::genererCodesManquants();   // le nouveau participant reçoit son code
+        }
         return true;
     };
 
@@ -3284,176 +3679,180 @@ void GestionEquipes::ouvrirGestionMembres(int idEquipe, int maxMembres,
 }
 void GestionEquipes::genererRapportPDF()
 {
-    // Actualiser les données depuis Oracle : le rapport couvre toutes les équipes.
+    // Badges des membres : un badge par participant, avec la compétition à laquelle il participe.
     if (!chargerEquipesDepuisOracle()) {
-        QMessageBox::warning(this, "Rapport PDF",
+        QMessageBox::warning(this, "Badges PDF",
                              "Impossible de lire les équipes depuis Oracle.\n"
                              "Vérifiez la connexion puis réessayez.");
         return;
     }
 
-    if (toutesLesEquipes.isEmpty()) {
-        QMessageBox::information(this, "Rapport PDF", "Aucune équipe à exporter.");
+    struct Badge { QString nom, equipe, competition, lieu, date, code; bool chef = false; int idCompetition = 0; };
+    QMap<int, LieuCompetition> lieuParId;
+    for (const LieuCompetition &l : chargerLieuxCompetitions()) lieuParId.insert(l.id, l);
+
+    // code d'accès de chaque participant (clé : "Prénom Nom|Équipe")
+    PorteAccueil::genererCodesManquants();
+    QMap<QString, QString> codeParMembre;
+    for (const QStringList &ligne : PorteAccueil::listerCodes())
+        codeParMembre.insert(ligne[0] + "|" + ligne[1], ligne[2]);
+
+    QList<Badge> badges;
+    for (const Equipe &e : toutesLesEquipes) {
+        const auto it = lieuParId.constFind(e.idCompetition);
+        QString lieu;
+        QString date;
+        if (it != lieuParId.constEnd()) {
+            QStringList parts;
+            if (!it->adresse.isEmpty()) parts << it->adresse;
+            if (!it->ville.isEmpty() && !it->adresse.contains(it->ville, Qt::CaseInsensitive)) parts << it->ville;
+            lieu = parts.join(", ");
+            date = it->date;
+        }
+        for (const QString &membre : e.nomsMembres) {
+            Badge b;
+            b.nom = membre;
+            b.equipe = e.nom;
+            b.competition = e.competition;
+            b.idCompetition = e.idCompetition;
+            b.lieu = lieu;
+            b.date = date;
+            b.code = codeParMembre.value(membre + "|" + e.nom);
+            b.chef = (!e.chef.isEmpty() && e.chef != "-" && membre.compare(e.chef, Qt::CaseInsensitive) == 0);
+            badges.append(b);
+        }
+    }
+    if (badges.isEmpty()) {
+        QMessageBox::information(this, "Badges PDF", "Aucun participant inscrit : aucun badge à générer.");
         return;
     }
+    // Regroupés par compétition, puis par équipe, le chef en premier.
+    std::stable_sort(badges.begin(), badges.end(), [](const Badge &x, const Badge &y) {
+        if (x.competition != y.competition) return x.competition < y.competition;
+        if (x.equipe != y.equipe) return x.equipe < y.equipe;
+        if (x.chef != y.chef) return x.chef;
+        return x.nom < y.nom;
+    });
 
-    const QString defaultName = QString("Rapport_HackTime_Equipes_%1.pdf")
-                                    .arg(QDate::currentDate().toString("yyyyMMdd"));
+    const QString defaultName = QString("Badges_HackTime_%1.pdf").arg(QDate::currentDate().toString("yyyyMMdd"));
     const QString fileName = QFileDialog::getSaveFileName(
-        this, "Enregistrer le rapport global", defaultName, "Fichiers PDF (*.pdf)");
+        this, "Enregistrer les badges", defaultName, "Fichiers PDF (*.pdf)");
     if (fileName.isEmpty()) return;
-
     QString outputPath = fileName;
     if (!outputPath.endsWith(".pdf", Qt::CaseInsensitive)) outputPath += ".pdf";
 
     QPdfWriter pdf(outputPath);
     pdf.setPageSize(QPageSize(QPageSize::A4));
     pdf.setResolution(96);
-    pdf.setTitle("HackTime - Rapport global des équipes");
+    pdf.setTitle("HackTime - Badges des membres");
     pdf.setCreator("HackTime - Gestion des équipes");
-    pdf.setPageMargins(QMarginsF(14, 14, 14, 16));
+    pdf.setPageMargins(QMarginsF(12, 12, 12, 12));
 
     QPainter painter(&pdf);
     if (!painter.isActive()) {
-        QMessageBox::critical(this, "Rapport PDF", "Impossible de créer le fichier PDF.");
+        QMessageBox::critical(this, "Badges PDF", "Impossible de créer le fichier PDF.");
         return;
     }
+    painter.setRenderHint(QPainter::Antialiasing);
 
     const QRect pageRect = pdf.pageLayout().paintRectPixels(pdf.resolution());
-    const int left = pageRect.left();
-    const int right = pageRect.right();
-    const int width = pageRect.width();
-    int y = pageRect.top();
-    const int bottom = pageRect.bottom();
+    const int cols = 2, rows = 4, gap = 14;
+    const int badgeW = (pageRect.width() - gap * (cols - 1)) / cols;
+    const int badgeH = (pageRect.height() - gap * (rows - 1)) / rows;
+    const QList<QColor> palette = {QColor("#2563EB"), QColor("#7C3AED"), QColor("#059669"), QColor("#DC2626"),
+                                   QColor("#D97706"), QColor("#0891B2"), QColor("#DB2777"), QColor("#4F46E5")};
 
-    auto drawHeader = [&]() {
-        painter.fillRect(QRect(left, y, width, 94), QColor("#0F172A"));
+    auto dessinerBadge = [&](const QRect &r, const Badge &b) {
+        const QColor couleur = palette[qAbs(b.idCompetition) % palette.size()];
+        QPainterPath cadre;
+        cadre.addRoundedRect(QRectF(r), 14, 14);
+        painter.setPen(QPen(QColor("#CBD5E1"), 1.2, Qt::DashLine));   // repère de découpe
+        painter.setBrush(Qt::white);
+        painter.drawPath(cadre);
+
+        // Bandeau supérieur : compétition.
+        painter.save();
+        painter.setClipPath(cadre);
+        const int bandeH = int(r.height() * 0.34);
+        painter.fillRect(QRect(r.left(), r.top(), r.width(), bandeH), couleur);
+        painter.restore();
+
+        // Trou de lanière.
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(255, 255, 255, 230));
+        painter.drawRoundedRect(QRectF(r.center().x() - 24, r.top() + 8, 48, 8), 4, 4);
+
+        painter.setPen(QColor(255, 255, 255, 215));
+        painter.setFont(QFont("Segoe UI", 7, QFont::Bold));
+        painter.drawText(QRect(r.left() + 14, r.top() + 22, r.width() - 28, 14), Qt::AlignLeft | Qt::AlignVCenter,
+                         "HACKTIME  •  COMPÉTITION");
         painter.setPen(Qt::white);
-        painter.setFont(QFont("Segoe UI", 19, QFont::Bold));
-        painter.drawText(QRect(left + 22, y + 15, width - 44, 32),
-                         Qt::AlignLeft | Qt::AlignVCenter, "HACKTIME");
-        painter.setFont(QFont("Segoe UI", 11, QFont::DemiBold));
-        painter.setPen(QColor("#FDBA74"));
-        painter.drawText(QRect(left + 22, y + 49, width - 44, 22),
-                         Qt::AlignLeft | Qt::AlignVCenter, "RAPPORT GLOBAL DES EQUIPES");
-        painter.setPen(QColor("#CBD5E1"));
-        painter.setFont(QFont("Segoe UI", 8));
-        painter.drawText(QRect(left + 22, y + 72, width - 44, 15),
-                         Qt::AlignLeft | Qt::AlignVCenter,
-                         "Généré le " + QDateTime::currentDateTime().toString("dd/MM/yyyy à HH:mm"));
-        y += 112;
+        QFont fComp("Segoe UI", 13, QFont::Bold);
+        painter.setFont(fComp);
+        painter.drawText(QRect(r.left() + 14, r.top() + 38, r.width() - 28, bandeH - 42),
+                         Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap,
+                         QFontMetrics(fComp).elidedText(b.competition, Qt::ElideRight, (r.width() - 28) * 2));
+
+        // Nom du membre.
+        int y = r.top() + bandeH + 14;
+        painter.setPen(QColor("#0F172A"));
+        QFont fNom("Segoe UI", 15, QFont::Bold);
+        painter.setFont(fNom);
+        painter.drawText(QRect(r.left() + 14, y, r.width() - 28, 30), Qt::AlignLeft | Qt::AlignVCenter,
+                         QFontMetrics(fNom).elidedText(b.nom, Qt::ElideRight, r.width() - 28));
+        y += 32;
+
+        // Rôle (pastille).
+        const QString role = b.chef ? "CHEF D'ÉQUIPE" : "PARTICIPANT";
+        QFont fRole("Segoe UI", 7, QFont::Bold);
+        painter.setFont(fRole);
+        const int rw = QFontMetrics(fRole).horizontalAdvance(role) + 18;
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(b.chef ? QColor("#FEF3C7") : QColor("#E0E7FF"));
+        painter.drawRoundedRect(QRect(r.left() + 14, y, rw, 18), 9, 9);
+        painter.setPen(b.chef ? QColor("#92400E") : QColor("#3730A3"));
+        painter.drawText(QRect(r.left() + 14, y, rw, 18), Qt::AlignCenter, role);
+        y += 26;
+
+        // Équipe, lieu d'accueil, date.
+        painter.setPen(QColor("#334155"));
+        QFont fInfo("Segoe UI", 8);
+        painter.setFont(fInfo);
+        const QFontMetrics fm(fInfo);
+        const int largeur = r.width() - 28;
+        painter.drawText(QRect(r.left() + 14, y, largeur, 15), Qt::AlignLeft | Qt::AlignVCenter,
+                         fm.elidedText("Équipe : " + b.equipe, Qt::ElideRight, largeur));
+        y += 16;
+        painter.drawText(QRect(r.left() + 14, y, largeur, 15), Qt::AlignLeft | Qt::AlignVCenter,
+                         fm.elidedText("Lieu : " + (b.lieu.isEmpty() ? QString("à confirmer") : b.lieu), Qt::ElideRight, largeur));
+        y += 16;
+        if (!b.date.isEmpty())
+            painter.drawText(QRect(r.left() + 14, y, largeur, 15), Qt::AlignLeft | Qt::AlignVCenter, "Date : " + b.date);
+        y += 18;
+        if (!b.code.isEmpty()) {
+            painter.setPen(QColor("#0F172A"));
+            painter.setFont(QFont("Segoe UI", 10, QFont::Bold));
+            painter.drawText(QRect(r.left() + 14, y, largeur, 18), Qt::AlignLeft | Qt::AlignVCenter,
+                             "Code d'accès : " + b.code);
+        }
+
+        // Pied de badge.
+        painter.fillRect(QRect(r.left(), r.bottom() - 8, r.width(), 9), couleur);
     };
 
-
-    int active = 0, ongoing = 0, incomplete = 0, participants = 0, capacity = 0;
-    for (const Equipe &e : toutesLesEquipes) {
-        if (e.statut == "Active") ++active;
-        else if (e.statut == "En cours") ++ongoing;
-        else ++incomplete;
-        participants += e.nomsMembres.size();
-        capacity += qMax(0, e.maxMembres);
-    }
-    const int available = qMax(0, capacity - participants);
-
-    drawHeader();
-    painter.setPen(QColor("#0F172A"));
-    painter.setFont(QFont("Segoe UI", 13, QFont::Bold));
-    painter.drawText(left, y, "1. SYNTHÈSE GÉNÉRALE");
-    y += 18;
-
-    const int gap = 9;
-    const int cardW = (width - gap * 3) / 4;
-    const QStringList labels = {"Équipes", "Actives", "En cours", "Incomplètes"};
-    const QStringList values = {QString::number(toutesLesEquipes.size()), QString::number(active),
-                                QString::number(ongoing), QString::number(incomplete)};
-    const QList<QColor> colors = {QColor("#2563EB"), QColor("#059669"),
-                                  QColor("#D97706"), QColor("#DC2626")};
-    for (int i = 0; i < 4; ++i) {
-        QRect card(left + i * (cardW + gap), y, cardW, 62);
-        painter.fillRect(card, QColor("#F8FAFC"));
-        painter.setPen(QColor("#E2E8F0")); painter.drawRect(card);
-        painter.fillRect(QRect(card.left(), card.top(), 4, card.height()), colors[i]);
-        painter.setPen(colors[i]); painter.setFont(QFont("Segoe UI", 17, QFont::Bold));
-        painter.drawText(QRect(card.left() + 12, card.top() + 5, card.width() - 18, 28), Qt::AlignLeft, values[i]);
-        painter.setPen(QColor("#475569")); painter.setFont(QFont("Segoe UI", 8));
-        painter.drawText(QRect(card.left() + 12, card.top() + 36, card.width() - 18, 18), Qt::AlignLeft, labels[i]);
-    }
-    y += 78;
-    painter.setPen(QColor("#334155")); painter.setFont(QFont("Segoe UI", 9));
-    painter.drawText(left, y, QString("Participants inscrits : %1     Capacité totale : %2     Places disponibles : %3")
-                     .arg(participants).arg(capacity).arg(available));
-    y += 28;
-
-    painter.setPen(QColor("#0F172A")); painter.setFont(QFont("Segoe UI", 13, QFont::Bold));
-    painter.drawText(left, y, "2. LISTE DÉTAILLÉE DES ÉQUIPES");
-    y += 16;
-
-    const int rowH = 48;
-    const int cols[] = {0, width * 22 / 100, width * 43 / 100, width * 61 / 100,
-                        width * 73 / 100, width * 86 / 100, width};
-    auto drawTableHeader = [&]() {
-        QRect header(left, y, width, 30);
-        painter.fillRect(header, QColor("#EAF1FB"));
-        painter.setPen(QColor("#1E3A5F")); painter.setFont(QFont("Segoe UI", 8, QFont::Bold));
-        const QString headers[] = {"Équipe", "Compétition", "Chef", "Membres", "Inscription", "Statut"};
-        for (int c = 0; c < 6; ++c)
-            painter.drawText(QRect(left + cols[c] + 6, y, cols[c+1] - cols[c] - 10, 30),
-                             Qt::AlignVCenter | Qt::AlignLeft, headers[c]);
-        y += 30;
-    };
-    drawTableHeader();
-
-    for (int i = 0; i < toutesLesEquipes.size(); ++i) {
-        if (y + rowH > bottom - 30) {
-            painter.setPen(QColor("#94A3B8")); painter.setFont(QFont("Segoe UI", 8));
-            painter.drawText(QRect(left, bottom - 18, width, 14), Qt::AlignRight, "HackTime - Rapport global");
-            pdf.newPage(); y = pdf.pageLayout().paintRectPixels(pdf.resolution()).top();
-            drawHeader();
-            painter.setPen(QColor("#0F172A")); painter.setFont(QFont("Segoe UI", 13, QFont::Bold));
-            painter.drawText(left, y, "2. LISTE DÉTAILLÉE DES ÉQUIPES (suite)"); y += 16;
-            drawTableHeader();
-        }
-        const Equipe &e = toutesLesEquipes[i];
-        QRect row(left, y, width, rowH);
-        painter.fillRect(row, (i % 2 == 0) ? QColor("#FFFFFF") : QColor("#F8FAFC"));
-        painter.setPen(QColor("#E2E8F0")); painter.drawLine(left, y + rowH, right, y + rowH);
-        const QString cells[] = {e.nom, e.competition, e.chef.isEmpty() ? "-" : e.chef,
-                                 e.membres, e.date, e.statut};
-        for (int c = 0; c < 6; ++c) {
-            painter.setPen(c == 5 ? (e.statut == "Active" ? QColor("#059669") :
-                            e.statut == "En cours" ? QColor("#2563EB") : QColor("#D97706")) : QColor("#334155"));
-            painter.setFont(QFont("Segoe UI", 7, c == 0 || c == 5 ? QFont::DemiBold : QFont::Normal));
-            QRect cell(left + cols[c] + 6, y + 3, cols[c+1] - cols[c] - 12, rowH - 6);
-            painter.drawText(cell, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextWordWrap,
-                             QFontMetrics(painter.font()).elidedText(cells[c], Qt::ElideRight, cell.width()));
-        }
-        y += rowH;
-    }
-
-    y += 24;
-    if (y + 90 > bottom - 25) {
-        pdf.newPage(); y = pdf.pageLayout().paintRectPixels(pdf.resolution()).top();
-        drawHeader();
-    }
-    painter.setPen(QColor("#0F172A")); painter.setFont(QFont("Segoe UI", 12, QFont::Bold));
-    painter.drawText(left, y, "3. DÉTAIL DES MEMBRES"); y += 22;
-    painter.setFont(QFont("Segoe UI", 8)); painter.setPen(QColor("#334155"));
-    for (const Equipe &e : toutesLesEquipes) {
-        QString line = e.nom + " : " + (e.nomsMembres.isEmpty() ? "Aucun participant inscrit" : e.nomsMembres.join(", "));
-        const QStringList wrapped = line.split(QRegularExpression("(?<=.{95})\\s+"));
-        for (const QString &part : wrapped) {
-            if (y + 16 > bottom - 28) {
-                painter.drawText(QRect(left, bottom - 18, width, 14), Qt::AlignRight, "HackTime - Rapport global");
-                pdf.newPage(); y = pdf.pageLayout().paintRectPixels(pdf.resolution()).top(); drawHeader();
-                painter.setFont(QFont("Segoe UI", 8)); painter.setPen(QColor("#334155"));
-            }
-            painter.drawText(left + 5, y, part); y += 15;
-        }
+    const int parPage = cols * rows;
+    for (int i = 0; i < badges.size(); ++i) {
+        if (i > 0 && i % parPage == 0) pdf.newPage();
+        const int pos = i % parPage;
+        const int c = pos % cols;
+        const int rr = pos / cols;
+        const QRect r(pageRect.left() + c * (badgeW + gap), pageRect.top() + rr * (badgeH + gap), badgeW, badgeH);
+        dessinerBadge(r, badges[i]);
     }
 
     painter.end();
-    QMessageBox::information(this, "Rapport PDF",
-                             "Le rapport global a été généré avec succès :\n" + outputPath);
+    QMessageBox::information(this, "Badges PDF",
+                             QString("%1 badge(s) généré(s) :\n%2").arg(badges.size()).arg(outputPath));
 }
 
 bool GestionEquipes::chargerEquipesDepuisOracle()
@@ -3549,204 +3948,3 @@ bool GestionEquipes::chargerEquipesDepuisOracle()
     qDebug() << "Nombre d'equipes chargees :" << toutesLesEquipes.size();
     return true;
 }
-
-
-void GestionEquipes::ouvrirPorteAccueil()
-{
-    // Scénario Arduino : le participant tape son code sur le clavier, Qt vérifie dans Oracle, le moteur ouvre la porte.
-    if (!porte) porte = new PorteAccueil(this);
-    porte->connecter();
-    PorteAccueil::assurerTables();
-    PorteAccueil::genererCodesManquants();
-
-    QDialog dlg(this);
-    dlg.setWindowTitle("Porte d'accueil");
-    dlg.resize(820, 600);
-    QVBoxLayout *root = new QVBoxLayout(&dlg);
-    root->setContentsMargins(18, 16, 18, 14);
-    root->setSpacing(10);
-
-    QLabel *titre = new QLabel("🚪  Porte d'accueil — accès par code personnel", &dlg);
-    titre->setStyleSheet("font-size:18px;font-weight:800;color:#0F172A;");
-    root->addWidget(titre);
-    QLabel *info = new QLabel(
-        "Chaque participant possède un code à 6 chiffres. Il le tape sur le clavier de la borne puis « # » : "
-        "Qt vérifie le code dans Oracle, l'inscrit dans le journal et commande le moteur qui ouvre la porte. "
-        "Un code inconnu laisse la porte fermée.", &dlg);
-    info->setStyleSheet("font-size:12px;color:#64748B;");
-    info->setWordWrap(true);
-    root->addWidget(info);
-
-    QLabel *etat = new QLabel(&dlg);
-    root->addWidget(etat);
-    auto majEtat = [&]() {
-        const bool ok = porte->estConnecte();
-        etat->setText((ok ? "● " : "○ ") + porte->etat());
-        etat->setStyleSheet(QString("font-size:12px;font-weight:600;color:%1;").arg(ok ? "#15803D" : "#94A3B8"));
-    };
-    majEtat();
-
-    // Dernier message brut reçu de la carte : montre si le clavier envoie bien « K|123456 »
-    QLabel *dernierMessage = new QLabel("Dernier message de la carte : aucun", &dlg);
-    dernierMessage->setStyleSheet("font-size:12px;color:#64748B;");
-    root->addWidget(dernierMessage);
-    connect(porte, &PorteAccueil::ligneRecue, &dlg, [&](const QString &ligne) {
-        if (!ligne.startsWith("D|"))                 // les « D| » (saisie en direct) sont affichés ailleurs
-            dernierMessage->setText("Dernier message de la carte : " + ligne);
-    });
-
-    // Saisie manuelle : permet de tester sans clavier branché
-    QHBoxLayout *saisie = new QHBoxLayout;
-    saisie->addWidget(new QLabel("Tester un code :", &dlg));
-    QLineEdit *champCode = new QLineEdit(&dlg);
-    champCode->setPlaceholderText("123456");
-    champCode->setMaxLength(6);
-    champCode->setValidator(new QRegularExpressionValidator(QRegularExpression("^[0-9]{0,6}$"), champCode));
-    champCode->setMaximumWidth(140);
-    QPushButton *btnVerifier = new QPushButton("✅  Vérifier le code", &dlg);
-    btnVerifier->setStyleSheet("QPushButton{background:#16A34A;color:white;border:0;border-radius:8px;"
-                               "font-weight:700;padding:8px 14px;}QPushButton:hover{background:#15803D;}");
-    saisie->addWidget(champCode);
-    saisie->addWidget(btnVerifier);
-    saisie->addStretch();
-    root->addLayout(saisie);
-
-    QLabel *resultat = new QLabel("En attente d'un code (clavier ou test manuel).", &dlg);
-    resultat->setWordWrap(true);
-    resultat->setMinimumHeight(40);
-    resultat->setAlignment(Qt::AlignLeft | Qt::AlignTop);
-    resultat->setStyleSheet("font-size:12px;color:#64748B;");
-    root->addWidget(resultat);
-
-    QLabel *titreJournal = new QLabel("Dernières entrées", &dlg);
-    titreJournal->setStyleSheet("font-weight:700;color:#334155;");
-    root->addWidget(titreJournal);
-
-    QTableWidget *table = new QTableWidget(&dlg);
-    table->setColumnCount(4);
-    table->setHorizontalHeaderLabels({"Heure", "Participant", "Équipe", "Résultat"});
-    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table->setAlternatingRowColors(true);
-    table->verticalHeader()->setVisible(false);
-    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
-    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    root->addWidget(table, 1);
-
-    auto rafraichir = [&]() {
-        const QList<QStringList> lignes = PorteAccueil::dernieresEntrees(15);
-        table->setRowCount(lignes.size());
-        for (int r = 0; r < lignes.size(); ++r)
-            for (int c = 0; c < 4; ++c)
-                table->setItem(r, c, new QTableWidgetItem(lignes[r][c]));
-    };
-    rafraichir();
-
-    auto afficher = [&](const PorteAccueil::Resultat &r) {
-        resultat->setText(r.message);
-        resultat->setStyleSheet(QString("font-size:12px;font-weight:700;color:%1;")
-                                    .arg(r.autorise ? "#15803D" : "#B91C1C"));
-    };
-    // Un code tapé sur le clavier de la borne arrive ici automatiquement.
-    connect(porte, &PorteAccueil::codeTraite, &dlg, [&](const PorteAccueil::Resultat &r) {
-        afficher(r);
-        rafraichir();
-    });
-
-    auto verifierSaisie = [&]() {
-        if (champCode->text().isEmpty()) return;
-        porte->traiterCode(champCode->text());      // le résultat s'affiche via le signal codeTraite
-        champCode->clear();
-        majEtat();
-    };
-    // Les chiffres tapés sur le clavier de la borne apparaissent en direct dans ce champ.
-    connect(porte, &PorteAccueil::saisieClavier, &dlg, [&](const QString &chiffres) {
-        champCode->setText(chiffres);
-    });
-    connect(btnVerifier, &QPushButton::clicked, &dlg, verifierSaisie);
-    connect(champCode, &QLineEdit::returnPressed, &dlg, verifierSaisie);
-
-    // Liste des codes (à remettre aux participants) + export
-    QPushButton *btnCodes = new QPushButton("🔑  Codes d'accès des participants", &dlg);
-    QPushButton *btnReco = new QPushButton("Reconnecter", &dlg);
-    QPushButton *btnFermer = new QPushButton("Fermer", &dlg);
-    QHBoxLayout *bas = new QHBoxLayout;
-    bas->addWidget(btnCodes);
-    bas->addWidget(btnReco);
-    bas->addStretch();
-    bas->addWidget(btnFermer);
-    root->addLayout(bas);
-
-    connect(btnFermer, &QPushButton::clicked, &dlg, &QDialog::accept);
-    connect(btnReco, &QPushButton::clicked, &dlg, [&]() { porte->connecter(); majEtat(); });
-    connect(btnCodes, &QPushButton::clicked, &dlg, [&]() {
-        QDialog dc(&dlg);
-        dc.setWindowTitle("Codes d'accès");
-        dc.resize(620, 520);
-        QVBoxLayout *l = new QVBoxLayout(&dc);
-        QLabel *t = new QLabel("🔑  Codes d'accès des participants", &dc);
-        t->setStyleSheet("font-size:16px;font-weight:800;color:#0F172A;");
-        l->addWidget(t);
-        QLabel *n = new QLabel("Chaque code est unique. Il figure aussi sur le badge PDF du participant.", &dc);
-        n->setStyleSheet("font-size:12px;color:#64748B;");
-        l->addWidget(n);
-
-        QTableWidget *tc = new QTableWidget(&dc);
-        tc->setColumnCount(3);
-        tc->setHorizontalHeaderLabels({"Participant", "Équipe", "Code"});
-        tc->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        tc->setAlternatingRowColors(true);
-        tc->verticalHeader()->setVisible(false);
-        tc->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-        tc->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-        tc->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-        l->addWidget(tc, 1);
-
-        QList<QStringList> codes;
-        auto charger = [&]() {
-            codes = PorteAccueil::listerCodes();
-            tc->setRowCount(codes.size());
-            for (int r = 0; r < codes.size(); ++r)
-                for (int c = 0; c < 3; ++c)
-                    tc->setItem(r, c, new QTableWidgetItem(codes[r][c]));
-        };
-        charger();
-
-        QHBoxLayout *b = new QHBoxLayout;
-        QPushButton *btnGen = new QPushButton("Générer les codes manquants", &dc);
-        QPushButton *btnCsv = new QPushButton("Exporter en CSV", &dc);
-        QPushButton *btnOk = new QPushButton("Fermer", &dc);
-        b->addWidget(btnGen);
-        b->addWidget(btnCsv);
-        b->addStretch();
-        b->addWidget(btnOk);
-        l->addLayout(b);
-
-        connect(btnOk, &QPushButton::clicked, &dc, &QDialog::accept);
-        connect(btnGen, &QPushButton::clicked, &dc, [&]() {
-            const int crees = PorteAccueil::genererCodesManquants();
-            charger();
-            QMessageBox::information(&dc, "Codes d'accès", QString("%1 code(s) créé(s).").arg(crees));
-        });
-        connect(btnCsv, &QPushButton::clicked, &dc, [&]() {
-            const QString chemin = QFileDialog::getSaveFileName(&dc, "Exporter les codes", "codes_acces.csv",
-                                                                "Fichiers CSV (*.csv)");
-            if (chemin.isEmpty()) return;
-            QFile f(chemin);
-            if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
-                QMessageBox::warning(&dc, "Codes d'accès", "Impossible d'écrire le fichier.");
-                return;
-            }
-            QString contenu = "Participant;Équipe;Code\n";
-            for (const QStringList &ligne : codes) contenu += ligne.join(';') + "\n";
-            f.write("\xEF\xBB\xBF");                 // BOM UTF-8 : Excel affiche bien les accents
-            f.write(contenu.toUtf8());
-        });
-        dc.exec();
-    });
-
-    dlg.exec();
-}
-

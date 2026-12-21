@@ -64,6 +64,12 @@ bool PorteAccueil::connecter()
     return true;
 }
 
+void PorteAccueil::deconnecter()
+{
+    m_arduino.close_arduino();
+    m_tampon.clear();
+}
+
 QString PorteAccueil::etat() const
 {
     if (!m_arduino.estConnecte()) return "Borne non connectée (Arduino absent)";
@@ -125,15 +131,39 @@ void PorteAccueil::assurerTables()
                  " CONSTRAINT FK_ACCUEIL_EQUIPE FOREIGN KEY (ID_EQUIPE)"
                  "   REFERENCES EQUIPE (ID_EQUIPE) ON DELETE CASCADE)");
 
-    if (!existe("user_tables", "table_name", "CODE_ACCES_PARTICIPANT"))
-        executer("CREATE TABLE CODE_ACCES_PARTICIPANT ("
-                 " ID_PARTICIPANT NUMBER PRIMARY KEY,"
-                 " CODE_ACCES VARCHAR2(6) NOT NULL,"
-                 " DATE_CREATION DATE DEFAULT SYSDATE NOT NULL,"
-                 " CONSTRAINT UQ_CODE_ACCES UNIQUE (CODE_ACCES),"
-                 " CONSTRAINT CK_CODE_ACCES CHECK (LENGTH(CODE_ACCES) = 6),"
-                 " CONSTRAINT FK_CODE_PARTICIPANT FOREIGN KEY (ID_PARTICIPANT)"
-                 "   REFERENCES PARTICIPANT (ID_PARTICIPANT) ON DELETE CASCADE)");
+    // Le code d'accès est une colonne de PARTICIPANT (6 chiffres, unique).
+    bool colonneExiste = false;
+    {
+        QSqlQuery q(db);
+        colonneExiste = q.exec("SELECT COUNT(*) FROM user_tab_columns "
+                               "WHERE table_name = 'PARTICIPANT' AND column_name = 'CODE_ACCES'")
+                        && q.next() && q.value(0).toInt() > 0;
+    }
+    if (!colonneExiste) {
+        executer("ALTER TABLE PARTICIPANT ADD (CODE_ACCES VARCHAR2(6))");
+        executer("ALTER TABLE PARTICIPANT ADD CONSTRAINT UQ_PARTICIPANT_CODE_ACCES UNIQUE (CODE_ACCES)");
+        executer("ALTER TABLE PARTICIPANT ADD CONSTRAINT CK_PARTICIPANT_CODE_ACCES "
+                 "CHECK (CODE_ACCES IS NULL OR REGEXP_LIKE(CODE_ACCES, '^[0-9]{6}$'))");
+        // Ancienne version : les codes étaient dans CODE_ACCES_PARTICIPANT -> on les récupère.
+        if (existe("user_tables", "table_name", "CODE_ACCES_PARTICIPANT"))
+            executer("UPDATE PARTICIPANT p SET p.CODE_ACCES = "
+                     "(SELECT a.CODE_ACCES FROM CODE_ACCES_PARTICIPANT a WHERE a.ID_PARTICIPANT = p.ID_PARTICIPANT) "
+                     "WHERE p.CODE_ACCES IS NULL AND EXISTS "
+                     "(SELECT 1 FROM CODE_ACCES_PARTICIPANT a WHERE a.ID_PARTICIPANT = p.ID_PARTICIPANT)");
+    }
+
+    // Date ET heure de la dernière entrée acceptée (TIMESTAMP(0) : SQL Developer affiche l'heure directement).
+    {
+        QSqlQuery q(db);
+        QString type;
+        if (q.exec("SELECT DATA_TYPE FROM user_tab_columns "
+                   "WHERE table_name = 'PARTICIPANT' AND column_name = 'DATE_ENTREE'") && q.next())
+            type = q.value(0).toString().toUpper();
+        if (type.isEmpty())
+            executer("ALTER TABLE PARTICIPANT ADD (DATE_ENTREE TIMESTAMP(0))");
+        else if (type == "DATE")   // ancienne version : DATE s'affiche sans l'heure -> on convertit
+            executer("ALTER TABLE PARTICIPANT MODIFY (DATE_ENTREE TIMESTAMP(0))");
+    }
 
     if (!existe("user_sequences", "sequence_name", "SEQ_JOURNAL_PORTE"))
         executer("CREATE SEQUENCE SEQ_JOURNAL_PORTE START WITH 1 INCREMENT BY 1 NOCACHE");
@@ -160,7 +190,7 @@ int PorteAccueil::genererCodesManquants()
     QList<int> ids;
     QSqlQuery q(db);
     if (!q.exec("SELECT ID_PARTICIPANT FROM PARTICIPANT "
-                "WHERE ID_PARTICIPANT NOT IN (SELECT ID_PARTICIPANT FROM CODE_ACCES_PARTICIPANT) "
+                "WHERE CODE_ACCES IS NULL "
                 "ORDER BY ID_PARTICIPANT")) {
         qDebug() << "Lecture des participants sans code impossible :" << q.lastError().text();
         return 0;
@@ -172,9 +202,9 @@ int PorteAccueil::genererCodesManquants()
         for (int essai = 0; essai < 30; ++essai) {            // un code déjà pris : on retire un autre
             const QString code = QString::number(QRandomGenerator::global()->bounded(100000, 1000000));
             QSqlQuery ins(db);
-            ins.prepare("INSERT INTO CODE_ACCES_PARTICIPANT (ID_PARTICIPANT, CODE_ACCES) VALUES (?, ?)");
-            ins.addBindValue(id);
+            ins.prepare("UPDATE PARTICIPANT SET CODE_ACCES = ? WHERE ID_PARTICIPANT = ? AND CODE_ACCES IS NULL");
             ins.addBindValue(code);
+            ins.addBindValue(id);
             if (ins.exec()) { ++crees; break; }
         }
     }
@@ -210,11 +240,10 @@ PorteAccueil::Resultat PorteAccueil::traiterCode(const QString &codeSaisi)
     // 1) le code existe-t-il, et à quel participant / équipe / compétition appartient-il ?
     QSqlQuery q(baseOracle());
     q.prepare("SELECT p.ID_PARTICIPANT, p.PRENOM, p.NOM, p.ID_EQUIPE, e.NOM_EQUIPE, c.NOM, c.STATUT "
-              "FROM CODE_ACCES_PARTICIPANT a "
-              "JOIN PARTICIPANT p ON p.ID_PARTICIPANT = a.ID_PARTICIPANT "
+              "FROM PARTICIPANT p "
               "LEFT JOIN EQUIPE e ON e.ID_EQUIPE = p.ID_EQUIPE "
               "LEFT JOIN COMPETITION c ON c.ID_COMPETITION = e.ID_COMPETITION "
-              "WHERE a.CODE_ACCES = ?");
+              "WHERE p.CODE_ACCES = ?");
     q.addBindValue(r.code);
     if (!q.exec() || !q.next())
         return refuser("CODE_INCONNU", "Code inconnu : la porte reste fermée.");
@@ -241,6 +270,15 @@ PorteAccueil::Resultat PorteAccueil::traiterCode(const QString &codeSaisi)
         a.addBindValue(idEquipe);
         a.addBindValue(idEquipe);
         if (!a.exec()) qDebug() << "Arrivée d'équipe non enregistrée :" << a.lastError().text();
+    }
+
+    // 4) date et heure d'entrée du participant dans PARTICIPANT.DATE_ENTREE (visible dans SQL Developer)
+    {
+        QSqlQuery u(baseOracle());
+        u.prepare("UPDATE PARTICIPANT SET DATE_ENTREE = SYSDATE WHERE ID_PARTICIPANT = ?");
+        u.addBindValue(r.idParticipant);
+        if (!u.exec()) qDebug() << "DATE_ENTREE non enregistrée :" << u.lastError().text();
+        else qDebug() << "DATE_ENTREE mise à jour pour le participant" << r.idParticipant;
     }
 
     r.autorise = true;
@@ -287,9 +325,8 @@ QList<QStringList> PorteAccueil::listerCodes()
     assurerTables();
 
     QSqlQuery q(baseOracle());
-    if (!q.exec("SELECT TRIM(p.PRENOM || ' ' || p.NOM), NVL(e.NOM_EQUIPE, '-'), NVL(a.CODE_ACCES, '-') "
+    if (!q.exec("SELECT TRIM(p.PRENOM || ' ' || p.NOM), NVL(e.NOM_EQUIPE, '-'), NVL(p.CODE_ACCES, '-') "
                 "FROM PARTICIPANT p "
-                "LEFT JOIN CODE_ACCES_PARTICIPANT a ON a.ID_PARTICIPANT = p.ID_PARTICIPANT "
                 "LEFT JOIN EQUIPE e ON e.ID_EQUIPE = p.ID_EQUIPE "
                 "ORDER BY e.NOM_EQUIPE, p.NOM, p.PRENOM")) {
         qDebug() << "Lecture des codes impossible :" << q.lastError().text();

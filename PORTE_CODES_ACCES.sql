@@ -1,8 +1,7 @@
 -- =====================================================================
--- PORTE D'ACCUEIL PAR CODE : tables necessaires
+-- PORTE D'ACCUEIL PAR CODE : le code du clavier est la colonne CODE_ACCES de PARTICIPANT
 -- A executer dans Oracle SQL Developer (connexion hackathon) avec F5 (Executer le script).
--- Les tables PARTICIPANT, EQUIPE et COMPETITION ne sont PAS modifiees.
--- L'application cree aussi ces tables toute seule au demarrage : ce script est facultatif
+-- L'application fait la meme chose toute seule au demarrage : ce script est facultatif
 -- mais utile pour voir / preparer les donnees.
 -- =====================================================================
 
@@ -15,16 +14,26 @@ CREATE TABLE ACCUEIL_EQUIPE (
 );
 -- (ORA-00955 : la table existe deja -> ignorer)
 
--- 2) Code personnel (6 chiffres, unique) de chaque participant
-CREATE TABLE CODE_ACCES_PARTICIPANT (
-    ID_PARTICIPANT NUMBER PRIMARY KEY,
-    CODE_ACCES     VARCHAR2(6) NOT NULL,
-    DATE_CREATION  DATE DEFAULT SYSDATE NOT NULL,
-    CONSTRAINT UQ_CODE_ACCES UNIQUE (CODE_ACCES),
-    CONSTRAINT CK_CODE_ACCES CHECK (LENGTH(CODE_ACCES) = 6),
-    CONSTRAINT FK_CODE_PARTICIPANT FOREIGN KEY (ID_PARTICIPANT)
-        REFERENCES PARTICIPANT (ID_PARTICIPANT) ON DELETE CASCADE
-);
+-- 2) Code personnel (6 chiffres, unique) : nouvelle colonne dans PARTICIPANT
+--    (ORA-01430 : la colonne existe deja -> ignorer)
+ALTER TABLE PARTICIPANT ADD (CODE_ACCES VARCHAR2(6));
+ALTER TABLE PARTICIPANT ADD CONSTRAINT UQ_PARTICIPANT_CODE_ACCES UNIQUE (CODE_ACCES);
+ALTER TABLE PARTICIPANT ADD CONSTRAINT CK_PARTICIPANT_CODE_ACCES
+    CHECK (CODE_ACCES IS NULL OR REGEXP_LIKE(CODE_ACCES, '^[0-9]{6}$'));
+
+-- 2b) Ancienne version : recuperer les codes de CODE_ACCES_PARTICIPANT (si cette table existe)
+-- UPDATE PARTICIPANT p SET p.CODE_ACCES =
+--     (SELECT a.CODE_ACCES FROM CODE_ACCES_PARTICIPANT a WHERE a.ID_PARTICIPANT = p.ID_PARTICIPANT)
+-- WHERE p.CODE_ACCES IS NULL
+--   AND EXISTS (SELECT 1 FROM CODE_ACCES_PARTICIPANT a WHERE a.ID_PARTICIPANT = p.ID_PARTICIPANT);
+-- COMMIT;
+-- DROP TABLE CODE_ACCES_PARTICIPANT;   -- une fois la migration verifiee
+
+-- 2c) Date et heure de la derniere entree acceptee par la porte (mise a jour a chaque code valide)
+--     (ORA-01430 : la colonne existe deja -> ignorer)
+ALTER TABLE PARTICIPANT ADD (DATE_ENTREE TIMESTAMP(0));
+--     Si la colonne existe deja en DATE (heure non affichee) : la convertir
+-- ALTER TABLE PARTICIPANT MODIFY (DATE_ENTREE TIMESTAMP(0));
 
 -- 3) Journal de la porte : chaque code tape (autorise ou refuse)
 CREATE SEQUENCE SEQ_JOURNAL_PORTE START WITH 1 INCREMENT BY 1 NOCACHE;
@@ -43,12 +52,11 @@ CREATE TABLE JOURNAL_PORTE (
 DECLARE
     v_code VARCHAR2(6);
 BEGIN
-    FOR p IN (SELECT ID_PARTICIPANT FROM PARTICIPANT
-              WHERE ID_PARTICIPANT NOT IN (SELECT ID_PARTICIPANT FROM CODE_ACCES_PARTICIPANT)) LOOP
+    FOR p IN (SELECT ID_PARTICIPANT FROM PARTICIPANT WHERE CODE_ACCES IS NULL) LOOP
         LOOP
             v_code := TO_CHAR(TRUNC(DBMS_RANDOM.VALUE(100000, 1000000)));
             BEGIN
-                INSERT INTO CODE_ACCES_PARTICIPANT (ID_PARTICIPANT, CODE_ACCES) VALUES (p.ID_PARTICIPANT, v_code);
+                UPDATE PARTICIPANT SET CODE_ACCES = v_code WHERE ID_PARTICIPANT = p.ID_PARTICIPANT;
                 EXIT;
             EXCEPTION WHEN DUP_VAL_ON_INDEX THEN NULL;   -- code deja pris : on en tire un autre
             END;
@@ -59,12 +67,15 @@ END;
 /
 
 -- Verifications
-SELECT p.ID_PARTICIPANT, p.PRENOM, p.NOM, e.NOM_EQUIPE, a.CODE_ACCES
+SELECT p.ID_PARTICIPANT, p.PRENOM, p.NOM, e.NOM_EQUIPE, p.CODE_ACCES
 FROM PARTICIPANT p
-LEFT JOIN CODE_ACCES_PARTICIPANT a ON a.ID_PARTICIPANT = p.ID_PARTICIPANT
 LEFT JOIN EQUIPE e ON e.ID_EQUIPE = p.ID_EQUIPE
 ORDER BY e.NOM_EQUIPE, p.NOM;
 
 -- SELECT j.DATE_ENTREE, p.PRENOM, p.NOM, j.CODE_SAISI, j.RESULTAT
 -- FROM JOURNAL_PORTE j LEFT JOIN PARTICIPANT p ON p.ID_PARTICIPANT = j.ID_PARTICIPANT
 -- ORDER BY j.DATE_ENTREE DESC;
+
+-- Voir la date/heure d'entree des participants (TO_CHAR pour afficher l'heure dans SQL Developer)
+-- SELECT PRENOM, NOM, CODE_ACCES, TO_CHAR(DATE_ENTREE, 'DD/MM/YYYY HH24:MI:SS') AS DATE_ENTREE
+-- FROM PARTICIPANT ORDER BY DATE_ENTREE DESC NULLS LAST;
