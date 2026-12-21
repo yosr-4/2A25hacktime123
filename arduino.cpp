@@ -71,8 +71,10 @@ int Arduino::write_to_arduino(const QByteArray &d)
         qDebug() << "Arduino : écriture impossible";
         return 1;
     }
-    serial->write(d);
-    return 0;
+    const qint64 n = serial->write(d);
+    serial->flush();                                  // envoi immédiat vers la carte
+    qDebug() << "Arduino envoi :" << d.trimmed() << "(" << n << "octets sur" << arduino_port_name << ")";
+    return n == d.size() ? 0 : 1;
 }
 
 QByteArray Arduino::read_from_arduino()

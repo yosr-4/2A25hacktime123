@@ -211,6 +211,7 @@ private:
     void ecranSuivantArduinoComp();            // jour suivant (appelé toutes les 5 secondes)
     void ecrireLcdComp(const QString &ligne1, const QString &ligne2);
     Arduino arduinoComp;
+    bool m_reprendreBorne = false;   // port prêté à la porte d'accueil (module Équipes)
     QTimer *minuterieArduinoComp = nullptr;    // change l'écran toutes les 5 secondes
     int indexArduinoComp = 0;                  // compétition affichée (parmi celles en cours)
     int jourArduinoComp = 0;                   // étape du planning affichée sur la borne

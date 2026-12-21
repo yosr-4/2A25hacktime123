@@ -1,0 +1,39 @@
+INTEGRATION HACKTIME - GESTION DES EQUIPES + PORTE D'ACCUEIL ARDUINO
+
+Cette version reprend le projet 2A25hacktime comme application principale et y integre
+la fonctionnalite « Porte d'accueil (Arduino) » du module GESTIONEQUIPE_porte_code.
+
+Integration realisee :
+- Conservation de l'application HackTime, de son interface et de ses modules existants.
+- Ajout du bouton « Porte d'accueil (Arduino) » dans le panneau Gestion des equipes.
+- Ajout du dialogue de gestion de la borne : etat de connexion, saisie manuelle,
+  lecture du clavier, journal des entrees, gestion et export CSV des codes.
+- Ajout de PorteAccueil (validation du code participant, journalisation Oracle,
+  enregistrement de l'arrivee de l'equipe et commande du moteur).
+- Reutilisation de la connexion Oracle Singleton deja ouverte par HackTime :
+  aucune deuxieme connexion Oracle n'est creee.
+- Ajout du sketch Arduino : arduino/porte_moteur/porte_moteur.ino.
+
+Compilation :
+1. Ouvrir HackTime.pro dans Qt Creator.
+2. Choisir le meme kit Qt 6.7.3 MinGW 64-bit que le projet initial.
+3. Verifier que le module Qt Serial Port est installe (sinon le projet compile
+   sans la borne, mais la connexion Arduino sera desactivee).
+4. Executer Run qmake, puis Rebuild All.
+
+Base Oracle :
+- Le programme tente de creer automatiquement ACCUEIL_EQUIPE,
+  CODE_ACCES_PARTICIPANT, JOURNAL_PORTE et SEQ_JOURNAL_PORTE.
+- Le script PORTE_CODES_ACCES.sql est fourni si vous preferez preparer
+  les objets manuellement. L'utilisateur Oracle doit disposer des droits requis.
+- La logique utilise les tables existantes PARTICIPANT, EQUIPE et COMPETITION.
+
+Materiel :
+- Arduino Uno, clavier matriciel 4x4, servomoteur SG90.
+- Le cablage et le protocole serie sont documentes dans
+  arduino/porte_moteur/porte_moteur.ino.
+
+IMPORTANT :
+La compilation Qt et les tests Oracle/Arduino n'ont pas pu etre executes ici
+(car l'environnement ne dispose pas de Qt Creator/qmake, du pilote Oracle local
+ni du materiel). Faire un Rebuild All et tester sur le PC de developpement.

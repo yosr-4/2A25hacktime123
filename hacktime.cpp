@@ -3055,7 +3055,7 @@ void HackTime::exporterPlanningPdfComp()
 void HackTime::initEquipe()
 {
     // Module Équipes (equipes.h / equipes.cpp, classe GestionEquipes) : CRUD équipes, membres, chef,
-    // carte de répartition (Team Proximity), Smart Team Advisor et rapport PDF.
+    // carte des lieux, Accueil & trajet, porte d'accueil Arduino, Smart Team Advisor et rapport PDF.
     // Il remplace l'ancien contenu statique de la page : on garde la barre latérale de HackTime
     // (widget_2) et on met le module à la place de l'ancien stackedWidget.
     // pageEquipes contient un « horizontalLayoutWidget » à taille fixe (1311 x 671) créé dans Designer :
@@ -3080,6 +3080,16 @@ void HackTime::initEquipe()
 
     auto *moduleEquipes = new GestionEquipes(ui->stackedWidget);
     ui->stackedWidget->addWidget(moduleEquipes);
+
+    // La porte d'accueil utilise la même carte série que la borne des compétitions / la pointeuse :
+    // on libère le port pendant que sa fenêtre est ouverte, puis on le reprend.
+    connect(moduleEquipes, &GestionEquipes::portSerieDemande, this, [this]() {
+        m_reprendreBorne = arduinoComp.estConnecte();
+        arduinoComp.close_arduino();
+    });
+    connect(moduleEquipes, &GestionEquipes::portSerieLibere, this, [this]() {
+        if (m_reprendreBorne) arduinoComp.connect_arduino();
+    });
     ui->stackedWidget->setCurrentWidget(moduleEquipes);
 }
 
