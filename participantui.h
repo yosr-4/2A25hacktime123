@@ -17,6 +17,7 @@ class QHBoxLayout;
 class QWidget;
 class QEvent;
 class AlerteSonore;
+class SonnerieCompetitions;
 
 namespace Ui { class HackTime; }
 
@@ -26,6 +27,9 @@ class ModuleParticipants : public QObject
 
 public:
     ModuleParticipants(Ui::HackTime *interface, QWidget *fenetre);
+
+signals:
+    void portSerieDemande();            // le buzzer a besoin du port série
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -53,6 +57,7 @@ private:
 
     // ---- Demi-scénario Arduino : alerte sonore d'engagement (participantalerte.h) ----
     AlerteSonore *alerte = nullptr;
+    SonnerieCompetitions *sonnerie = nullptr;        // scénario : sonnerie des compétitions
     QLabel *lblAlerteEtat = nullptr;
     QLabel *lblAlerteBilan = nullptr;
     QLabel *lblAlerteMessage = nullptr;
@@ -76,6 +81,7 @@ private:
 
     void creerCarteAlerte();
     void majCarteAlerte();
+    void ouvrirSonnerie();
     void alerteEngagement();                      // bilan Oracle -> son du buzzer
     void alerteAutomatique(int type);             // son déclenché par une action (si « Son automatique » est coché)
 };

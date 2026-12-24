@@ -33,6 +33,7 @@ public:
     void jouer(NiveauAlerte a);                       // envoie le code de l'alerte au buzzer
     static NiveauAlerte niveauDuBilan(const BilanEngagement &b);
     static QString libelle(NiveauAlerte a);
+    void envoyer(char code);                          // lettre libre (sonnerie des compétitions)
     QByteArray dernierEnvoi() const { return m_dernierEnvoi; }
 
 private:

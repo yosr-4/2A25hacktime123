@@ -3071,7 +3071,12 @@ void HackTime::initEquipe()
 
 void HackTime::initParticipant()
 {
-    moduleParticipants = new ModuleParticipants(ui, this);
+    auto *module = new ModuleParticipants(ui, this);
+    moduleParticipants = module;
+    // La borne des compétitions prend le port au démarrage : la page Participants le donne au buzzer
+    connect(module, &ModuleParticipants::portSerieDemande, this, [this]() {
+        arduinoComp.close_arduino();
+    });
 }
 
 // =====================================================================

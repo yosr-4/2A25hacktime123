@@ -32,6 +32,13 @@ struct InfoParticipant {
 };
 
 // Une ligne de l'historique d'un participant (ce qu'il a fait / ce qui lui est arrivé)
+struct DeplacementHisto {
+    QString idParticipant;
+    QDateTime date;
+    int de = 0;
+    int vers = 0;
+};
+
 struct EvenementHistorique {
     QDateTime date;
     QString   code;       // INSCRIPTION, MODIFICATION, AFFECTATION, STATUT, RELANCE
@@ -80,7 +87,12 @@ public:
     // Liste (avec recherche nom/prénom/e-mail/téléphone/équipe) triée selon l'index :
     // 0 ID, 1 Nom A-Z, 2 Nom Z-A, 3 Prénom A-Z, 4 Prénom Z-A, 5 E-mail A-Z, 6 E-mail Z-A
     static QList<InfoParticipant> lister(const QString &recherche = QString(), int ordre = 0);
+    // Place automatiquement un participant dans une équipe de SA compétence (4 à 6 membres) ; retourne l'ID équipe (0 = en attente)
+    static int affecterAutomatiquement(const QString &id, QString *message = nullptr);
     static bool affecterEquipe(const QString &id, int idEquipe);
+    static void journaliserDeplacement(const QString &id, int de, int vers, const QString &statutAvant);
+    static QList<DeplacementHisto> historiqueDeplacements(int limite = 60);
+    static bool retirerDeEquipe(const QString &id);        // remet le participant « sans équipe » (statut Affecté/Validé → Inscrit)
     static bool changerStatut(const QString &id, const QString &statut);
     static bool enregistrerRelance(const QString &id);
     static int  prochainIdEquipe();
@@ -132,13 +144,17 @@ struct EquipeProposee {
     int    nbCompetences = 0;
     int    score = 0;                       // score de compatibilité /100
     QString etat;                           // "Nouvelle", "Complétée", "Incomplète"
+    QString competence;                     // compétence de l'équipe (toutes les équipes sont composées par compétence)
     int nbNouveaux() const { int n = 0; for (bool b : nouveau) if (b) n++; return n; }
 };
 struct ResultatComposition {
     QList<EquipeProposee> equipes;
     QList<InfoParticipant> enAttente;       // participants qui ne peuvent pas encore former une équipe
+    int equipesReorganisees = 0;            // équipes mixtes (compétences différentes) dissoutes puis recomposées par compétence
+    int sansCompetence = 0;                 // participants en attente parce que leur compétence n'est pas renseignée
 };
 // `tous` = tous les participants (les inactifs sont ignorés)
+QStringList typesCompetition();            // types de compétition proposés dans le formulaire
 ResultatComposition composerEquipes(const QList<InfoParticipant> &tous, int tailleMin, int premierIdNouvelleEquipe);
 
 // Score de compatibilité d'un groupe (0..100)

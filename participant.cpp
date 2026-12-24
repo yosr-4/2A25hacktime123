@@ -280,6 +280,21 @@ bool Participant::affecterEquipe(const QString &id, int idEquipe)
     return true;
 }
 
+bool Participant::retirerDeEquipe(const QString &id)
+{
+    QSqlQuery q;
+    q.prepare("UPDATE participant SET id_equipe = 0, "
+              "statut = CASE WHEN statut IN ('AFFECTE', 'VALIDE') THEN 'INSCRIT' ELSE statut END "
+              "WHERE id_participant = :id");
+    q.bindValue(":id", id.toInt());
+    if (!q.exec()) {
+        qDebug() << "Erreur SQL retirerDeEquipe :" << q.lastError().text();
+        return false;
+    }
+    journaliser(id, "RETRAIT_EQUIPE", "0");
+    return true;
+}
+
 bool Participant::changerStatut(const QString &id, const QString &statut)
 {
     QSqlQuery q;
@@ -372,6 +387,32 @@ void Participant::journaliser(const QString &id, const QString &code, const QStr
         qDebug() << "Erreur SQL journaliser :" << q.lastError().text();
 }
 
+void Participant::journaliserDeplacement(const QString &id, int de, int vers, const QString &statutAvant)
+{
+    journaliser(id, "DEPLACEMENT", QString("%1>%2|%3").arg(de).arg(vers).arg(statutAvant));
+}
+
+QList<DeplacementHisto> Participant::historiqueDeplacements(int limite)
+{
+    QList<DeplacementHisto> liste;
+    QSqlQuery q;
+    if (!q.exec("SELECT id_participant, date_action, details FROM historique_participant "
+                "WHERE action = 'DEPLACEMENT' ORDER BY date_action DESC")) {
+        qDebug() << "Erreur SQL historiqueDeplacements :" << q.lastError().text();
+        return liste;
+    }
+    while (q.next() && liste.size() < limite) {
+        DeplacementHisto d;
+        d.idParticipant = q.value(0).toString();
+        d.date = q.value(1).toDateTime();
+        const QString det = q.value(2).toString().section('|', 0, 0);
+        d.de = det.section('>', 0, 0).toInt();
+        d.vers = det.section('>', 1, 1).toInt();
+        liste.append(d);
+    }
+    return liste;
+}
+
 QList<EvenementHistorique> Participant::historique(const QString &id)
 {
     QList<EvenementHistorique> liste;
@@ -422,12 +463,25 @@ QString libelleCompetence(const QString &code)
     if (code == "DATA")      return "Data / IA";
     if (code == "MARKETING") return "Marketing";
     if (code == "GESTION")   return "Gestion de projet";
+    if (code == "MOBILE")    return "Mobile";
+    if (code == "CYBER")     return "Cybersécurité";
+    if (code == "CLOUD")     return "Cloud / DevOps";
+    if (code == "IOT")       return "IoT / Embarqué";
+    if (code == "BLOCKCHAIN") return "Blockchain";
+    if (code == "JEUX")      return "Jeux vidéo";
     return "-";
 }
 
 QStringList codesCompetences()
 {
-    return {"DEV", "DESIGN", "DATA", "MARKETING", "GESTION"};
+    return {"DEV", "DESIGN", "DATA", "MARKETING", "GESTION", "MOBILE", "CYBER", "CLOUD", "IOT", "BLOCKCHAIN", "JEUX"};
+}
+
+QStringList typesCompetition()
+{
+    return {"Développement", "Design", "Data / IA", "Cybersécurité", "IoT / Embarqué", "Cloud / DevOps",
+            "Mobile", "Marketing", "Gestion de projet", "Blockchain", "Jeux vidéo",
+            "FinTech", "HealthTech", "GreenTech", "EdTech", "Smart City", "Innovation sociale"};
 }
 
 QString libelleEvenement(const EvenementHistorique &e)
@@ -436,6 +490,7 @@ QString libelleEvenement(const EvenementHistorique &e)
     if (e.code == "MODIFICATION") return "Informations du profil modifiées";
     if (e.code == "AFFECTATION")  return QString("Affecté à l'équipe n° %1").arg(e.details);
     if (e.code == "STATUT")       return QString("Statut passé à « %1 »").arg(libelleStatut(e.details));
+    if (e.code == "EMAIL")        return QString("E-mail reçu : %1").arg(e.details);
     if (e.code == "CERTIFICAT")   return "Certificat de participation délivré";
     if (e.code == "RELANCE")      return QString("Relance n° %1 reçue").arg(e.details.isEmpty() ? QString("?") : e.details);
     return e.code;
@@ -708,17 +763,107 @@ static ResultatComposition composerGroupe(const QList<InfoParticipant> &tous, in
     return res;
 }
 
-// Les équipes sont composées à l'intérieur de chaque compétition (un participant ne change pas de compétition)
+// Les équipes sont composées PAR COMPÉTENCE : chaque équipe regroupe des participants de la même compétence (4 à 6 membres).
+//  - une équipe déjà homogène (même compétence), ou qui contient un participant VALIDÉ, est conservée ;
+//  - une équipe mixte sans participant validé est dissoute : ses membres sont replacés selon leur compétence ;
+//  - un participant sans compétence renseignée ne peut pas être placé (il reste en attente).
 ResultatComposition composerEquipes(const QList<InfoParticipant> &tous, int tailleMin, int premierId)
 {
-    QMap<QString, QList<InfoParticipant>> parComp;
-    for (const InfoParticipant &p : tous) parComp[p.competition].append(p);
-
     ResultatComposition res;
+    auto connue = [](const InfoParticipant &p) { return !p.competence.trimmed().isEmpty() && libelleCompetence(p.competence) != "-"; };
+
+    QList<InfoParticipant> actifs;
+    double somme = 0.0;
+    QSet<QString> compGlobales;
+    for (const InfoParticipant &p : tous) {
+        if (p.statut == "INACTIF") continue;
+        actifs.append(p);
+        somme += p.niveau;
+        compGlobales.insert(cleCompetence(p));
+    }
+    if (actifs.isEmpty()) return res;
+    const double niveauGlobal = somme / actifs.size();
+    const int nbComp = compGlobales.size();
+
+    // ---- équipes existantes : conservées ou dissoutes ----
+    QMap<int, QList<InfoParticipant>> equipes;
+    for (const InfoParticipant &p : actifs) if (p.aEquipe()) equipes[p.idEquipe].append(p);
+
+    QMap<QString, QList<InfoParticipant>> parComp;      // membres des équipes conservées + participants à placer
+    for (auto it = equipes.constBegin(); it != equipes.constEnd(); ++it) {
+        QMap<QString, int> compte;
+        bool toutesConnues = true, valide = false;
+        for (const InfoParticipant &m : it.value()) {
+            if (connue(m)) compte[m.competence]++; else toutesConnues = false;
+            if (m.statut == "VALIDE") valide = true;
+        }
+        const bool homogene = toutesConnues && compte.size() == 1;
+        if (homogene || valide) {
+            QString dom; int max = -1;
+            for (auto c = compte.constBegin(); c != compte.constEnd(); ++c)
+                if (c.value() > max) { max = c.value(); dom = c.key(); }
+            parComp[dom.isEmpty() ? QString("AUTRE") : dom].append(it.value());
+        } else {
+            res.equipesReorganisees++;
+            for (InfoParticipant m : it.value()) {
+                m.idEquipe = 0;                          // replacé selon sa compétence
+                if (connue(m)) parComp[m.competence].append(m);
+                else { res.enAttente.append(m); res.sansCompetence++; }
+            }
+        }
+    }
+    for (const InfoParticipant &p : actifs) {
+        if (p.aEquipe()) continue;
+        if (connue(p)) parComp[p.competence].append(p);
+        else { res.enAttente.append(p); res.sansCompetence++; }
+    }
+
+    // ---- composition dans chaque compétence ----
     int prochain = premierId;
     for (auto it = parComp.constBegin(); it != parComp.constEnd(); ++it) {
         ResultatComposition r = composerGroupe(it.value(), tailleMin, prochain);
-        for (const EquipeProposee &eq : r.equipes) {
+        QMap<int, QList<InfoParticipant>> ancres;           // équipes de la compétence (pour y ajouter les restants)
+        for (const InfoParticipant &m : it.value()) if (m.aEquipe()) ancres[m.idEquipe].append(m);
+
+        // les participants restants rejoignent une équipe de leur compétence qui a encore de la place (6 maximum)
+        QList<InfoParticipant> restants = r.enAttente;
+        r.enAttente.clear();
+        for (const InfoParticipant &p : restants) {
+            int cible = -1, tailleCible = kMaxEquipe;
+            for (int i = 0; i < r.equipes.size(); ++i)
+                if (r.equipes[i].membres.size() < tailleCible) { tailleCible = r.equipes[i].membres.size(); cible = i; }
+            int ancreId = 0;
+            for (auto a = ancres.constBegin(); a != ancres.constEnd(); ++a) {
+                bool dejaCarte = false;
+                for (const EquipeProposee &e : r.equipes) if (e.existante && e.idEquipe == a.key()) dejaCarte = true;
+                if (!dejaCarte && a.value().size() < tailleCible) { tailleCible = a.value().size(); cible = -2; ancreId = a.key(); }
+            }
+            if (cible == -2) {
+                EquipeProposee e;
+                e.idEquipe = ancreId;
+                e.existante = true;
+                e.membres = ancres[ancreId];
+                for (int k = 0; k < e.membres.size(); ++k) e.nouveau.append(false);
+                r.equipes.append(e);
+                cible = r.equipes.size() - 1;
+            }
+            if (cible < 0) { r.enAttente.append(p); continue; }
+            r.equipes[cible].membres.append(p);
+            r.equipes[cible].nouveau.append(true);
+        }
+
+        const QString lib = libelleCompetence(it.key());
+        for (EquipeProposee eq : r.equipes) {
+            finaliserEquipe(eq, tailleMin, niveauGlobal, nbComp);
+            if (eq.existante) eq.etat = (eq.membres.size() >= tailleMin) ? "Complétée" : "Incomplète";
+            // « compatibilité » : niveaux proches (60) + taille de l'équipe (40) — la compétence est la même pour tous
+            int nmin = 99, nmax = 0;
+            for (const InfoParticipant &m : eq.membres) { nmin = std::min(nmin, m.niveau); nmax = std::max(nmax, m.niveau); }
+            const double ecart = eq.membres.isEmpty() ? 0.0 : double(nmax - nmin);
+            const double sNiveau = std::max(0.0, 60.0 * (1.0 - ecart / 2.0));
+            const double sTaille = 40.0 * std::min(1.0, double(eq.membres.size()) / double(tailleMin));
+            eq.score = int(std::lround(sNiveau + sTaille));
+            eq.competence = (lib == "-") ? QString("Non renseignée") : lib;
             res.equipes.append(eq);
             if (!eq.existante) prochain = std::max(prochain, eq.idEquipe + 1);
         }
@@ -728,3 +873,69 @@ ResultatComposition composerEquipes(const QList<InfoParticipant> &tous, int tail
 }
 
 } // namespace Metier
+
+
+// ---------------------------------------------------------------------------
+//  Affectation automatique à l'inscription : une équipe regroupe des participants de la même compétence.
+//  1) on rejoint une équipe existante de cette compétence qui n'est pas pleine (la moins remplie d'abord) ;
+//  2) sinon, si 4 participants (ou plus) de cette compétence n'ont pas d'équipe, on crée une nouvelle équipe (6 maximum) ;
+//  3) sinon le participant reste « Inscrit » en attendant d'autres personnes de sa compétence.
+// ---------------------------------------------------------------------------
+int Participant::affecterAutomatiquement(const QString &id, QString *message)
+{
+    auto dire = [&](const QString &t) { if (message) *message = t; };
+    const QList<InfoParticipant> tous = lister();
+    const InfoParticipant *moi = nullptr;
+    for (const InfoParticipant &p : tous) if (p.id == id) { moi = &p; break; }
+    if (!moi) { dire("Participant introuvable."); return 0; }
+    if (moi->aEquipe()) { dire(QString("Le participant est déjà dans l'équipe n° %1.").arg(moi->idEquipe)); return moi->idEquipe; }
+    if (moi->statut == "INACTIF") { dire("Participant inactif : pas d'affectation."); return 0; }
+
+    auto cle = [](const InfoParticipant &p) { return p.competence.trimmed().isEmpty() ? QString("AUTRE") : p.competence; };
+    const QString maCle = cle(*moi);
+    const QString libelle = Metier::libelleCompetence(moi->competence);
+
+    // 1) équipes existantes : compétence dominante = la mienne, et moins de kMaxEquipe membres
+    QMap<int, QMap<QString, int>> compte;
+    QMap<int, int> taille;
+    for (const InfoParticipant &p : tous)
+        if (p.aEquipe() && p.statut != "INACTIF") { compte[p.idEquipe][cle(p)]++; taille[p.idEquipe]++; }
+    int meilleure = 0;
+    for (auto it = taille.constBegin(); it != taille.constEnd(); ++it) {
+        QString dom; int max = -1;
+        const QMap<QString, int> &cm = compte[it.key()];
+        for (auto c = cm.constBegin(); c != cm.constEnd(); ++c)
+            if (c.value() > max) { max = c.value(); dom = c.key(); }
+        if (dom != maCle || it.value() >= kMaxEquipe) continue;
+        if (meilleure == 0 || it.value() < taille[meilleure]) meilleure = it.key();
+    }
+    if (meilleure > 0) {
+        if (affecterEquipe(id, meilleure)) {
+            dire(QString("Affecté automatiquement à l'équipe n° %1 (compétence : %2, %3 membres maintenant).")
+                     .arg(meilleure).arg(libelle).arg(taille[meilleure] + 1));
+            return meilleure;
+        }
+    }
+
+    // 2) nouvelle équipe avec les participants de la même compétence qui n'ont pas encore d'équipe
+    QList<InfoParticipant> groupe;
+    for (const InfoParticipant &p : tous)
+        if (!p.aEquipe() && p.statut != "INACTIF" && cle(p) == maCle) groupe.append(p);
+    if (groupe.size() >= kMinEquipe) {
+        std::stable_sort(groupe.begin(), groupe.end(), [&](const InfoParticipant &a, const InfoParticipant &b) {
+            if ((a.id == id) != (b.id == id)) return a.id == id;      // le nouveau participant en premier
+            return a.id.toInt() < b.id.toInt();
+        });
+        if (groupe.size() > kMaxEquipe) groupe = groupe.mid(0, kMaxEquipe);
+        const int nouvelle = prochainIdEquipe();
+        int ok = 0;
+        for (const InfoParticipant &p : groupe) if (affecterEquipe(p.id, nouvelle)) ok++;
+        dire(QString("Nouvelle équipe n° %1 créée automatiquement : %2 participants de la compétence « %3 ».")
+                 .arg(nouvelle).arg(ok).arg(libelle));
+        return nouvelle;
+    }
+
+    dire(QString("En attente d'équipe : il faut au moins %1 participants de la compétence « %2 » (actuellement %3 sans équipe).")
+             .arg(kMinEquipe).arg(libelle).arg(groupe.size()));
+    return 0;
+}

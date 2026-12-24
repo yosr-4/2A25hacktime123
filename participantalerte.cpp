@@ -51,3 +51,11 @@ QString AlerteSonore::libelle(NiveauAlerte a)
     }
     return QString();
 }
+
+// envoie une lettre + '\n' à la carte (sonnerie des compétitions)
+void AlerteSonore::envoyer(char code)
+{
+    m_dernierEnvoi = QByteArray(1, code) + "\n";
+    if (m_arduino.estConnecte())
+        m_arduino.write_to_arduino(m_dernierEnvoi);
+}
