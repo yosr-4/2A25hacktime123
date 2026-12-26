@@ -228,7 +228,7 @@ private:
     void majHeuresJourComp();                   // recalcule les heures affichées
     void enregistrerJourneeComp();              // enregistre le jour (remplace ses étapes)
     void effacerJourneeComp();                  // supprime le planning du jour
-    void exporterPlanningPdfComp();             // affiche PDF du planning du jour
+    void exporterPlanningPdfComp();             // affiche PDF du planning : tous les jours, une page par jour
     int idPlanningComp() const;
     int nbJoursPlanningComp() const;
     QWidget *ongletPlanningComp = nullptr;
