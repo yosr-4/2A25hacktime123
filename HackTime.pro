@@ -39,8 +39,14 @@ SOURCES += \
     notification.cpp \
     participant.cpp \
     participantalerte.cpp \
+    participantfx.cpp \
+    participantmail.cpp \
+    participantqr.cpp \
+    smtpclient.cpp \
+    sonneriecompetitions.cpp \
     participantui.cpp \
     pointage.cpp \
+    porteaccueil.cpp \
     rapportemploye.cpp \
     smtp.cpp \
     statsemploye.cpp \
@@ -61,8 +67,14 @@ HEADERS += \
     notification.h \
     participant.h \
     participantalerte.h \
+    participantfx.h \
+    participantmail.h \
+    participantqr.h \
+    smtpclient.h \
+    sonneriecompetitions.h \
     participantui.h \
     pointage.h \
+    porteaccueil.h \
     rapportemploye.h \
     smtp.h \
     statsemploye.h \

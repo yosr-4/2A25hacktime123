@@ -15,6 +15,8 @@ class QLabel;
 class QLineEdit;
 class QComboBox;
 class QScrollArea;
+class QDialog;
+class PorteAccueil;
 
 struct Equipe
 {
@@ -32,6 +34,18 @@ struct Equipe
     QStringList nomsMembres;
 };
 
+struct LieuCompetition
+{
+    int id = 0;
+    QString nom;
+    QString adresse;
+    QString ville;
+    QString date;
+    double lat = 0.0;
+    double lon = 0.0;
+    bool localisee = false;
+};
+
 QT_BEGIN_NAMESPACE
 namespace Ui { class GestionEquipes; }
 QT_END_NAMESPACE
@@ -46,6 +60,10 @@ public:
 protected:
     void resizeEvent(QResizeEvent *event) override;
 
+signals:
+    void portSerieDemande();
+    void portSerieLibere();
+
 private slots:
     void chargerPage(int page);
     void onTeamSelected(int row, int column);
@@ -54,7 +72,8 @@ private slots:
     void filtrerParComboBox();
     void on_btnStatistiques_clicked();
     void ouvrirSmartTeamAdvisor();
-    void ouvrirTeamProximity();
+    void ouvrirGuideAccueil();
+    void ouvrirPorteAccueil();
     void genererRapportPDF();
 
 private:
@@ -62,8 +81,10 @@ private:
     QList<Equipe> toutesLesEquipes;
     QList<Equipe> equipesAffichees;
     int currentPage = 1;
+    PorteAccueil *porte = nullptr;
 
     QFrame *panneauDroit = nullptr;
+    QDialog *dlgStatistiques = nullptr;
     QScrollArea *pageScrollArea = nullptr;
     QLineEdit *editNomEquipe = nullptr;
     QLineEdit *editDateEquipe = nullptr;

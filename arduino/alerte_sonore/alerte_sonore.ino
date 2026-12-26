@@ -14,6 +14,10 @@
      W   participants « À surveiller »       -> 2 bips moyens
      R   participants « À risque / Inactif » -> alarme : 3 bips longs graves
 
+   Sonnerie des compétitions (début d'un créneau selon son type) :
+     D travail   A atelier   M formation   B pause   E repas   C cérémonie
+     F fin d'un créneau      P chronomètre en pause      T test
+
    Câblage (un seul composant) :
      Buzzer : patte + -> D8 ,  patte - -> GND
    ===================================================================== */
@@ -42,6 +46,41 @@ void jouer(char code) {
       break;
     case 'R':                                   // à risque : alarme grave
       for (int i = 0; i < 3; ++i) note(250, 500, 150);
+      break;
+
+    // ---- Sonnerie des compétitions (planning) ----
+    case 'D':                       // début : 1 bip long, aigu
+      note(1500, 1000, 0);
+      break;
+    case 'A':                       // ATELIER : 3 moyens
+      for (int k = 0; k < 3; k++) note(1200, 500, 200);
+      break;
+    case 'M':                       // FORMATION : 1 long + 1 court
+      note(1000, 900, 200);
+      note(1800, 150, 0);
+      break;
+    case 'B':                       // activité PAUSE du planning : 4 moyens
+      for (int k = 0; k < 4; k++) note(2000, 250, 200);
+      break;
+    case 'E':                       // REPAS : 5 très courts
+      for (int k = 0; k < 5; k++) note(1700, 80, 100);
+      break;
+    case 'C':                       // CEREMONIE : 2 courts + 1 long, qui monte
+      note(800, 150, 150);
+      note(1200, 150, 150);
+      note(1800, 1000, 0);
+      break;
+    case 'F':                       // fin : 2 bips courts, graves
+      note(500, 300, 200);
+      note(500, 300, 0);
+      break;
+    case 'P':                       // pause : 3 bips très courts (différent de D et de F)
+      note(800, 80, 70);
+      note(800, 80, 70);
+      note(800, 80, 0);
+      break;
+    case 'T':                       // test
+      note(1000, 100, 0);
       break;
   }
 }

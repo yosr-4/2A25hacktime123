@@ -34,6 +34,9 @@ class QSystemTrayIcon;
 class QPushButton;
 class QTableWidget;
 class QComboBox;
+class QTimeEdit;
+class QLineEdit;
+class QVBoxLayout;
 class StatsWidget;
 
 // Module Employés : compétition proche (rappel « aujourd'hui / demain / dans 2 jours »)
@@ -202,15 +205,44 @@ private:
     QPixmap fondLogin, fondLoginAjuste;
     QPropertyAnimation *clignotementLoginComp = nullptr;
     // scénario Arduino (borne : nom de la compétition en cours + planning de chaque jour, toutes les 5 s)
+    void remplirJurysComp(const QVariant &choisi);   // liste déroulante des jurys (employés Jury)
     void initArduinoComp();
     void envoyerArduinoComp();                 // (re)démarre l'affichage de la borne
     void ecranSuivantArduinoComp();            // jour suivant (appelé toutes les 5 secondes)
     void ecrireLcdComp(const QString &ligne1, const QString &ligne2);
     Arduino arduinoComp;
+    bool m_reprendreBorne = false;   // port prêté à la porte d'accueil (module Équipes)
     QTimer *minuterieArduinoComp = nullptr;    // change l'écran toutes les 5 secondes
     int indexArduinoComp = 0;                  // compétition affichée (parmi celles en cours)
-    int jourArduinoComp = 0;                   // jour du planning affiché
+    int jourArduinoComp = 0;                   // étape du planning affichée sur la borne
     QPointer<QWidget> zoneCourbesStatsComp;  // zone du graphique dans l'onglet Statistiques
+
+    // MÉTIER : onglet « Planning » : programme de chaque jour de chaque compétition (table PLANNING)
+    //   activité 2 h, pause café, activité 2 h, déjeuner, activité 2 h, pause café, activité 3 h
+    void preparerPlanningComp();
+    void remplirChoixPlanningComp();            // liste des compétitions
+    void remplirJoursPlanningComp();            // liste des jours de la compétition choisie
+    void afficherPlanningComp();                // frise du jour (lue dans Oracle) + formulaire
+    void remplirFormulaireJourComp(const QVector<EtapePlanning> &etapes);
+    QVector<EtapePlanning> journeeFormulaireComp() const;   // les 7 étapes calculées du formulaire
+    void majHeuresJourComp();                   // recalcule les heures affichées
+    void enregistrerJourneeComp();              // enregistre le jour (remplace ses étapes)
+    void effacerJourneeComp();                  // supprime le planning du jour
+    void exporterPlanningPdfComp();             // affiche PDF du planning du jour
+    int idPlanningComp() const;
+    int nbJoursPlanningComp() const;
+    QWidget *ongletPlanningComp = nullptr;
+    QComboBox *planCompetitionComp = nullptr, *planJourComp = nullptr;
+    QTimeEdit *planDebutJourComp = nullptr, *planFinSaisieComp = nullptr;   // début et fin de la journée
+    QComboBox *planActComp[4] = {};                                   // les 4 activités du jour
+    QLabel *planSalleInfoComp = nullptr;      // salle de la compétition (choisie dans la liste)
+    QString sallePlanningComp() const;        // salle de la compétition choisie dans l'onglet
+    QComboBox *planDureePauseComp[3] = {};                            // durée des 3 pauses
+    QLabel *planHeureActComp[4] = {}, *planHeurePauseComp[3] = {};
+    QLabel *planFinJourComp = nullptr, *planResumeComp = nullptr;
+    QVBoxLayout *planListeComp = nullptr;
+    QPushButton *planEnregistrerComp = nullptr, *planEffacerComp = nullptr;
+    QVector<EtapePlanning> planEtapesComp;      // étapes du jour affiché
 
     // ----- MODULE EMPLOYE
     void preparerBarreHauteEmp();
