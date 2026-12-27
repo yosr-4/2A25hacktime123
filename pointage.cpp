@@ -1,9 +1,56 @@
 #include "pointage.h"
 
+#include <QDebug>
 #include <QRegularExpression>
+#include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QVariant>
+
+// même structure que la partie 9 de tout_relier_oracle.sql
+bool Pointage::assurerSchema(QString *erreur)
+{
+    QSqlQuery q;
+    if (!q.exec("SELECT COUNT(*) FROM USER_TAB_COLUMNS WHERE TABLE_NAME = 'EMPLOYE' AND COLUMN_NAME = 'BADGE'")
+        || !q.next()) {
+        if (erreur) *erreur = q.lastError().text();
+        return false;
+    }
+    if (q.value(0).toInt() == 0) {
+        QSqlQuery a;
+        if (!a.exec("ALTER TABLE EMPLOYE ADD (BADGE VARCHAR2(30) CONSTRAINT UQ_EMPLOYE_BADGE UNIQUE)")) {
+            if (erreur) *erreur = "colonne EMPLOYE.BADGE : " + a.lastError().text();
+            return false;
+        }
+        qDebug() << "Pointage : colonne EMPLOYE.BADGE ajoutée";
+    }
+
+    if (!q.exec("SELECT COUNT(*) FROM USER_TABLES WHERE TABLE_NAME = 'POINTAGE'") || !q.next()) {
+        if (erreur) *erreur = q.lastError().text();
+        return false;
+    }
+    if (q.value(0).toInt() == 0) {
+        QSqlQuery a;
+        if (!a.exec("CREATE TABLE POINTAGE ("
+                    " ID_POINTAGE NUMBER CONSTRAINT PK_POINTAGE PRIMARY KEY,"
+                    " ID_EMPLOYE  NUMBER NOT NULL"
+                    "   CONSTRAINT FK_POINTAGE_EMPLOYE REFERENCES EMPLOYE (ID_EMPLOYE) ON DELETE CASCADE,"
+                    " DEBUT       DATE   NOT NULL,"
+                    " FIN         DATE,"
+                    " CONSTRAINT CK_POINTAGE_FIN CHECK (FIN IS NULL OR FIN >= DEBUT))")) {
+            if (erreur) *erreur = "table POINTAGE : " + a.lastError().text();
+            return false;
+        }
+        qDebug() << "Pointage : table POINTAGE créée";
+    }
+    return true;
+}
+
+int Pointage::nombreBadges()
+{
+    QSqlQuery q("SELECT COUNT(*) FROM EMPLOYE WHERE BADGE IS NOT NULL");
+    return q.next() ? q.value(0).toInt() : 0;
+}
 
 qint64 Pointage::secondes() const
 {
@@ -68,31 +115,76 @@ bool Pointage::associer(int idEmploye, const QString &badge, QString *erreur)
         if (erreur) *erreur = "badge illisible";
         return false;
     }
-    // un seul employé par badge (contrainte UQ_EMPLOYE_BADGE)
+    // tout est validé ensemble par un COMMIT explicite : le badge est écrit dans Oracle
+    // tout de suite, et non seulement gardé par l'application
+    QSqlDatabase db = QSqlDatabase::database();
+    const bool tx = db.transaction();
+    auto echec = [&](const QString &message) {
+        if (tx) db.rollback();
+        if (erreur) *erreur = message;
+        return false;
+    };
+
+    // un seul employé par badge (contrainte UQ_EMPLOYE_BADGE) : l'ancien porteur
+    // perd le badge, son service en cours est donc terminé maintenant
     QSqlQuery q;
+    q.prepare("SELECT ID_EMPLOYE FROM EMPLOYE WHERE BADGE = :badge AND ID_EMPLOYE <> :id");
+    q.bindValue(":badge", uid);
+    q.bindValue(":id", idEmploye);
+    if (q.exec()) {
+        while (q.next())
+            terminerService(q.value(0).toInt());
+    }
     q.prepare("UPDATE EMPLOYE SET BADGE = NULL WHERE BADGE = :badge AND ID_EMPLOYE <> :id");
     q.bindValue(":badge", uid);
     q.bindValue(":id", idEmploye);
-    if (!q.exec()) {
-        if (erreur) *erreur = q.lastError().text();
-        return false;
-    }
+    if (!q.exec())
+        return echec(q.lastError().text());
     q.prepare("UPDATE EMPLOYE SET BADGE = :badge WHERE ID_EMPLOYE = :id");
     q.bindValue(":badge", uid);
     q.bindValue(":id", idEmploye);
-    if (!q.exec() || q.numRowsAffected() != 1) {
-        if (erreur) *erreur = q.lastError().text();
+    if (!q.exec())
+        return echec(q.lastError().text());
+    if (q.numRowsAffected() == 0)
+        return echec("employé introuvable dans la table EMPLOYE");
+    if (tx && !db.commit())
+        return echec("COMMIT refusé : " + db.lastError().text());
+
+    // vérification : le badge est relu dans Oracle
+    if (badgeDe(idEmploye) != uid) {
+        if (erreur) *erreur = "le badge n'a pas été enregistré dans la base (colonne EMPLOYE.BADGE)";
         return false;
     }
     return true;
 }
 
-bool Pointage::retirerBadge(int idEmploye)
+int Pointage::terminerService(int idEmploye)
 {
+    QSqlQuery q;
+    q.prepare("UPDATE POINTAGE SET FIN = :fin WHERE ID_EMPLOYE = :id AND FIN IS NULL");
+    q.bindValue(":fin", QDateTime::currentDateTime());
+    q.bindValue(":id", idEmploye);
+    return q.exec() ? q.numRowsAffected() : 0;
+}
+
+bool Pointage::retirerBadge(int idEmploye, QString *erreur)
+{
+    QSqlDatabase db = QSqlDatabase::database();
+    const bool tx = db.transaction();
+    terminerService(idEmploye);
     QSqlQuery q;
     q.prepare("UPDATE EMPLOYE SET BADGE = NULL WHERE ID_EMPLOYE = :id");
     q.bindValue(":id", idEmploye);
-    return q.exec();
+    if (!q.exec()) {
+        if (tx) db.rollback();
+        if (erreur) *erreur = q.lastError().text();
+        return false;
+    }
+    if (tx && !db.commit()) {
+        if (erreur) *erreur = "COMMIT refusé : " + db.lastError().text();
+        return false;
+    }
+    return true;
 }
 
 // Passage du badge : ouvre le service de l'employé, ou le ferme s'il est déjà en service.

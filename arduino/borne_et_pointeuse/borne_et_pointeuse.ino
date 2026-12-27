@@ -22,6 +22,9 @@
      Lecteur RC522 (7 fils) : SDA -> 2   SCK -> 13   MOSI -> 11   MISO -> 12
                               RST -> 3   GND -> GND  3.3V -> 3.3V   (IRQ : rien)
      ATTENTION : le RC522 s'alimente en 3.3V, jamais en 5V.
+     ATTENTION : sur le shield, la rangée « GND VDD VO RS RW E D0..D7 BLA BLK » à côté de
+     l'écran = broches de l'ÉCRAN, pas de l'Arduino. SDA et RST vont sur les broches
+     numériques 2 et 3 de l'Arduino (rangée du bord, côté connecteurs DIGITAL).
 
    Bibliothèques : « LiquidCrystal » (incluse dans Arduino IDE)
                    « MFRC522 » de GithubCommunity (Gestionnaire de bibliothèques)
@@ -53,6 +56,8 @@ unsigned long debutAffichage = 0;     // moment où l'écran actuel a été affi
 unsigned long finMessageBadge = 0;    // 0 = la borne affiche ses écrans
 String dernierBadge;
 unsigned long dernierPassage = 0;
+bool lecteurPresent = false;          // lecteur RC522 détecté (registre de version lisible)
+unsigned long derniereVerification = 0;
 
 // ----------------------------------------------------------------- LCD
 // les 16 caractères visibles d'une ligne
@@ -87,7 +92,10 @@ void avancer(const String &s, int &pos) {
   if (pos >= (int)s.length() + ESPACE) pos = 0;
 }
 
+// Chaque nouvel écran réinitialise le LCD : si un parasite (câble, lecteur RFID)
+// a désynchronisé l'écran, les caractères bizarres disparaissent tout de suite.
 void afficher(const String &l1, const String &l2) {
+  lcd.begin(16, 2);
   ligne1 = l1;
   ligne2 = l2;
   pos1 = 0;
@@ -98,7 +106,13 @@ void afficher(const String &l1, const String &l2) {
 
 // ----------------------------------------------------------------- messages de Qt
 // "C|ligne1|ligne2" (borne des compétitions) ou "B|ligne1|ligne2" (pointage)
+// "?" : Qt demande l'état du lecteur (envoyé à chaque connexion, la carte n'est pas
+//       redémarrée par Qt : sans cela l'erreur du démarrage ne serait jamais vue)
 void traiter(const String &ligne) {
+  if (ligne == "?") {
+    Serial.println(lecteurPresent ? "RC522_OK" : "ERREUR_RC522");
+    return;
+  }
   if (ligne.length() < 2) return;
   const char type = ligne.charAt(0);
   if (type != 'C' && type != 'B') return;
@@ -152,13 +166,24 @@ void setup() {
   afficher(borne1, borne2);
 
   SPI.begin();                        // 11, 12, 13 (+ 10 en sortie : rétroéclairage allumé)
+  verifierLecteur();
+}
+
+// Lecteur présent ? (registre de version lisible). Sinon il est recherché à nouveau
+// toutes les 2 s : un fil mal enfoncé puis remis en place suffit, sans redémarrer.
+void verifierLecteur() {
+  derniereVerification = millis();
   lecteur.PCD_Init();
   const byte version = lecteur.PCD_ReadRegister(MFRC522::VersionReg);
-  if (version == 0x00 || version == 0xFF) {   // lecteur absent ou mal câblé
+  const bool present = !(version == 0x00 || version == 0xFF);
+  if (present && !lecteurPresent) {
+    Serial.println("RC522_OK");
+  } else if (!present && (lecteurPresent || derniereVerification < 3000)) {
     Serial.println("ERREUR_RC522");
     finMessageBadge = millis() + DUREE_BADGE;
     afficher("RC522 ABSENT", "VERIFIER CABLES");
   }
+  lecteurPresent = present;
 }
 
 void loop() {
@@ -174,7 +199,17 @@ void loop() {
     }
   }
 
-  lireBadge();
+  if (lecteurPresent) {
+    lireBadge();
+    // toutes les 2 s : le lecteur répond-il toujours ? (fil débranché)
+    if (millis() - derniereVerification >= 2000) {
+      derniereVerification = millis();
+      const byte v = lecteur.PCD_ReadRegister(MFRC522::VersionReg);
+      if (v == 0x00 || v == 0xFF) verifierLecteur();
+    }
+  } else if (millis() - derniereVerification >= 2000) {
+    verifierLecteur();                // nouvelle tentative de détection
+  }
 
   // fin du message du badge : la borne reprend son dernier écran
   if (finMessageBadge != 0 && (long)(millis() - finMessageBadge) >= 0) {

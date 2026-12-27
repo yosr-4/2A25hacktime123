@@ -4520,6 +4520,20 @@ void HackTime::preparerPointageEmp()
             rafraichirPointageEmp();
     });
     m_timerPointeuseEmp->start(5000);
+
+    // les badges sont enregistrés dans Oracle (EMPLOYE.BADGE) : ceux associés lors d'un
+    // lancement précédent fonctionnent tout de suite, sans les associer à nouveau
+    QString erreurSchema;
+    if (!Pointage::assurerSchema(&erreurSchema)) {
+        m_dernierPassageEmp->setText("⚠️  Badges : base non prête (" + erreurSchema.toHtmlEscaped()
+                                     + "). Exécutez tout_relier_oracle.sql.");
+    } else {
+        const int n = Pointage::nombreBadges();
+        m_dernierPassageEmp->setText(n == 0
+            ? QString("Aucun badge enregistré dans la base : associez un badge à un employé.")
+            : QString("💾  %1 badge%2 enregistré%2 dans la base Oracle : passez-le%3 sur le lecteur pour pointer.")
+                  .arg(n).arg(n > 1 ? "s" : "").arg(n > 1 ? "s" : ""));
+    }
 }
 
 // Ouvre la liaison série commune (borne LCD + lecteur de badge) si le module
@@ -4540,6 +4554,14 @@ void HackTime::connecterPointeuseEmp(bool silencieux)
                                : "Port de l'Arduino occupé : fermez le moniteur série de l'Arduino IDE.", true);
 #endif
         }
+    }
+    // une fois par connexion (la borne a pu ouvrir le port avant ce module) : état du
+    // lecteur RC522, la réponse RC522_OK / ERREUR_RC522 est affichée par lirePointeuseEmp
+    if (!arduinoComp.estConnecte()) {
+        m_etatLecteurDemandeEmp = false;
+    } else if (!m_etatLecteurDemandeEmp) {
+        m_etatLecteurDemandeEmp = true;
+        arduinoComp.write_to_arduino("?\n");
     }
     if (!m_etatPointeuseEmp)
         return;
@@ -4562,10 +4584,13 @@ void HackTime::lirePointeuseEmp()
     while ((fin = m_tamponPointeuseEmp.indexOf('\n')) >= 0) {
         const QString ligne = QString::fromLatin1(m_tamponPointeuseEmp.left(fin)).trimmed();
         m_tamponPointeuseEmp.remove(0, fin + 1);
+        qDebug().noquote() << "Pointeuse (Arduino) :" << ligne;
         if (ligne.startsWith("BADGE:"))
             traiterBadgeEmp(ligne.mid(6));
         else if (ligne == "ERREUR_RC522")
-            messageEmp("Lecteur RC522 non détecté : vérifiez les câbles (3.3V, SDA=10, RST=9).", true);
+            messageEmp("Lecteur RC522 non détecté : vérifiez les câbles (3.3V, GND, SDA = broche 2, RST = broche 3).", true);
+        else if (ligne == "RC522_OK")
+            messageEmp("Lecteur de badge RC522 détecté : vous pouvez passer les badges.");
     }
 }
 
@@ -4599,11 +4624,14 @@ void HackTime::retirerBadgeEmp()
         return;
     }
     if (QMessageBox::question(this, "Retirer le badge",
-                              QString("Retirer le badge %1 à %2 ?\nSes pointages déjà enregistrés sont conservés.")
+                              QString("Retirer le badge %1 à %2 ?\nSon service en cours est terminé maintenant ; ses pointages sont conservés.")
                                   .arg(badge, e->nomComplet())) != QMessageBox::Yes)
         return;
-    if (Pointage::retirerBadge(e->getId()))
+    QString erreur;
+    if (Pointage::retirerBadge(e->getId(), &erreur))
         notifierEmp("POINTAGE", QString("Badge %1 retiré à %2").arg(badge, e->nomComplet()));
+    else
+        messageEmp("Le badge n'a pas pu être retiré dans la base : " + erreur, true);
     rafraichirPointageEmp();
 }
 
@@ -4621,14 +4649,15 @@ void HackTime::traiterBadgeEmp(const QString &badge)
         QString erreur;
         const bool ok = Pointage::associer(m_associationEmp, uid, &erreur);
         m_associationEmp = 0;
-        arduinoComp.write_to_arduino(ok ? messageLcdEmp("BADGE ASSOCIE", nom)
-                                        : messageLcdEmp("ERREUR", "BADGE NON ASSOCIE"));
+        arduinoComp.write_to_arduino(ok ? messageLcdEmp("BADGE ENREGISTRE", nom)
+                                        : messageLcdEmp("ERREUR", "BADGE NON ENREGISTRE"));
         if (ok) {
-            m_dernierPassageEmp->setText(QString("🔗  <b>%1</b> — badge <b>%2</b> associé à <b>%3</b>")
+            m_dernierPassageEmp->setText(QString("💾  <b>%1</b> — badge <b>%2</b> enregistré dans la base pour <b>%3</b> "
+                                                 "(valable aussi aux prochains lancements)")
                                              .arg(heure, uid, nom.toHtmlEscaped()));
             notifierEmp("POINTAGE", QString("Badge %1 associé à %2").arg(uid, nom));
         } else {
-            messageEmp("Le badge n'a pas pu être associé : " + erreur, true);
+            messageEmp("Le badge n'a pas pu être enregistré dans la base : " + erreur, true);
         }
         rafraichirToutEmp();
         return;

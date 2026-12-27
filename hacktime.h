@@ -310,6 +310,7 @@ private:
     bool m_notifsWindowsEmp = true;             // réglage « Notifications Windows » (QSettings)
     int m_dernierIdCompEmp = 0;                 // plus grand ID_COMPETITION déjà réparti
     QByteArray m_tamponPointeuseEmp;            // octets reçus, découpés en lignes
+    bool m_etatLecteurDemandeEmp = false;       // « ? » déjà envoyé sur cette connexion
     int m_associationEmp = 0;                   // employé qui recevra le prochain badge (0 = pointage normal)
     QTimer *m_timerPointeuseEmp = nullptr;      // reconnexion de la carte + durées mises à jour
     QLabel *m_etatPointeuseEmp = nullptr;
