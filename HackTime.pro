@@ -55,9 +55,11 @@ SOURCES += \
 HEADERS += \
     arduino.h \
     assistantia.h \
+    atelierapercu.h \
     atelierassistant.h \
     atelierdata.h \
     atelierui.h \
+    atelierxlsx.h \
     competition.h \
     connection.h \
     employe.h \

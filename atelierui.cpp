@@ -1,27 +1,36 @@
 #include "atelierui.h"
+#include "atelierxlsx.h"
+#include "atelierapercu.h"
 #include "ui_hacktime.h"
 
 #include <QComboBox>
 #include <QDateTimeEdit>
+#include <QDialog>
+#include <QDoubleSpinBox>
 #include <QEvent>
-#include <QFile>
 #include <QFileDialog>
+#include <QFontMetrics>
+#include <QGridLayout>
+#include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
+#include <QMap>
 #include <QMessageBox>
-#include <QPageLayout>
-#include <QPageSize>
+#include <QPaintEvent>
+#include <QPair>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPlainTextEdit>
-#include <QPrinter>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStandardPaths>
+#include <QTabWidget>
 #include <QTableWidget>
-#include <QTextDocument>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -53,65 +62,157 @@ static QString texteDuree(int minutes)
     return QString("%1 h %2").arg(h).arg(m, 2, 10, QChar('0'));
 }
 
-static QString champCsv(QString s)
+// 1 234,50 DT (format français, comme le reste de l'application)
+static QString texteMontant(double v, int decimales = 2)
 {
-    s.replace('"', "\"\"");
-    return "\"" + s + "\"";
+    return QLocale(QLocale::French).toString(v, 'f', decimales) + " DT";
+}
+
+// Palette des cercles (la même que le graphique du module Employés)
+static QColor couleurPalette(int i)
+{
+    static const char *const c[] = {"#1a5ae8", "#ff8c1a", "#1fa35b", "#7a4be0", "#0fa3b1", "#e0508f",
+                                    "#c9a400", "#6b7691", "#d33a3a", "#3fb0ff", "#8a5a2b", "#4a9b2f"};
+    return QColor(c[i % 12]);
 }
 
 // ====================================================================
-//  GraphiqueAtelier
+//  DonutAtelier : graphique en cercle (anneau) + légende, dessiné avec QPainter
+//  (même principe que l'anneau du module Employés, mais découpé en tranches).
+//  Remplace l'ancien histogramme à barres : utilisé dans la fenêtre des statistiques.
 // ====================================================================
-GraphiqueAtelier::GraphiqueAtelier(QWidget *parent) : QWidget(parent), m_valeurs(12, 0)
+namespace {
+
+class DonutAtelier : public QWidget
 {
-    setMinimumHeight(190);
-}
+public:
+    struct Tranche { QString nom; double valeur; QColor couleur; };
 
-void GraphiqueAtelier::setValeurs(const QVector<int> &parMois)
-{
-    m_valeurs = parMois;
-    m_valeurs.resize(12);
-    update();
-}
+    explicit DonutAtelier(QWidget *parent = nullptr) : QWidget(parent) { setMinimumSize(380, 260); }
 
-void GraphiqueAtelier::paintEvent(QPaintEvent *)
-{
-    static const char *mois[12] = {"J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"};
+    // centreHaut / centreBas : texte au milieu du cercle ; unite : ajoutée aux valeurs de la légende
+    void setDonnees(const QList<Tranche> &tranches, const QString &titre, const QString &centreHaut,
+                    const QString &centreBas, const QString &unite = QString(), int decimales = 0)
+    {
+        m_tranches = tranches;
+        m_titre = titre;
+        m_centreHaut = centreHaut;
+        m_centreBas = centreBas;
+        m_unite = unite;
+        m_decimales = decimales;
+        update();
+    }
 
-    QPainter p(this);
-    p.setRenderHint(QPainter::Antialiasing);
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
 
-    const QRectF r = QRectF(rect()).adjusted(6, 20, -6, -24);
-    const int maxi = std::max(1, *std::max_element(m_valeurs.begin(), m_valeurs.end()));
-    const double colonne = r.width() / 12.0;
-    const double largeur = colonne * 0.56;
+        const QColor texte("#0B1630"), discret("#6B7A99"), piste("#EEF2F8");
 
-    QFont f = font();
-    f.setPointSizeF(8.5);
-    p.setFont(f);
+        int haut = 8;
+        if (!m_titre.isEmpty()) {
+            QFont f = font();
+            f.setBold(true);
+            f.setPointSizeF(f.pointSizeF() + 1.5);
+            p.setFont(f);
+            p.setPen(texte);
+            p.drawText(QRect(8, 6, width() - 16, 24), Qt::AlignLeft | Qt::AlignVCenter, m_titre);
+            haut = 38;
+        }
 
-    p.setPen(QColor("#E3EAF6"));
-    p.drawLine(QPointF(r.left(), r.bottom()), QPointF(r.right(), r.bottom()));
+        double total = 0;
+        int nbTranches = 0;
+        for (const Tranche &t : m_tranches)
+            if (t.valeur > 0) { total += t.valeur; ++nbTranches; }
 
-    for (int i = 0; i < 12; ++i) {
-        const double h = r.height() * m_valeurs[i] / maxi;
-        const double x = r.left() + i * colonne + (colonne - largeur) / 2.0;
-        const QRectF barre(x, r.bottom() - std::max(h, 3.0), largeur, std::max(h, 3.0));
+        const QRectF zone(8, haut, width() - 16, height() - haut - 8);
+        const double diametre = std::max(80.0, std::min(zone.height() - 8, zone.width() * 0.5));
+        const QRectF cercle(zone.left() + 4, zone.top() + (zone.height() - diametre) / 2.0, diametre, diametre);
+        const double epaisseur = diametre * 0.2;
+        const QRectF interieur = cercle.adjusted(epaisseur, epaisseur, -epaisseur, -epaisseur);
 
-        p.setPen(Qt::NoPen);
-        p.setBrush(m_valeurs[i] > 0 ? QColor("#1665E8") : QColor("#E3EAF6"));
-        p.drawRoundedRect(barre, 4, 4);
+        if (total <= 0) {   // aucune donnée : anneau vide
+            QPainterPath vide;
+            vide.addEllipse(cercle);
+            vide.addEllipse(interieur);
+            p.setPen(Qt::NoPen);
+            p.setBrush(piste);
+            p.drawPath(vide);
+            p.setPen(discret);
+            p.setFont(font());
+            p.drawText(interieur, Qt::AlignCenter, "Aucune donnée");
+            return;
+        }
 
-        p.setPen(QColor("#6B7A99"));
-        p.drawText(QRectF(r.left() + i * colonne, r.bottom() + 5, colonne, 16), Qt::AlignCenter, mois[i]);
+        // ---- tranches : départ en haut, sens horaire
+        double depart = 90.0;
+        for (const Tranche &t : m_tranches) {
+            if (t.valeur <= 0) continue;
+            const double angle = 360.0 * t.valeur / total;
+            QPainterPath chemin;
+            chemin.arcMoveTo(cercle, depart);
+            chemin.arcTo(cercle, depart, -angle);                 // bord extérieur (sens horaire)
+            chemin.arcTo(interieur, depart - angle, angle);       // bord intérieur (retour)
+            chemin.closeSubpath();
+            p.setPen(QPen(Qt::white, 2));
+            p.setBrush(t.couleur);
+            p.drawPath(chemin);
+            depart -= angle;
+        }
 
-        if (m_valeurs[i] > 0) {
-            p.setPen(QColor("#0B1630"));
-            p.drawText(QRectF(r.left() + i * colonne, barre.top() - 17, colonne, 15), Qt::AlignCenter,
-                       QString::number(m_valeurs[i]));
+        // ---- texte au centre
+        QFont gras = font();
+        gras.setBold(true);
+        QFont grand = gras;
+        grand.setPointSizeF(std::max(10.0, diametre / 11.0));
+        p.setFont(grand);
+        p.setPen(texte);
+        p.drawText(interieur.adjusted(0, -12, 0, -12), Qt::AlignCenter, m_centreHaut);
+        p.setFont(font());
+        p.setPen(discret);
+        p.drawText(interieur.adjusted(0, 18, 0, 18), Qt::AlignCenter, m_centreBas);
+
+        // ---- légende à droite du cercle
+        const double lx = cercle.right() + 28;
+        const double largeurLegende = zone.right() - lx;
+        if (largeurLegende < 120) return;
+        const double ligne = 26.0;
+        const int maxLignes = std::max(1, int(zone.height() / ligne));
+        double y = zone.top() + std::max(0.0, (zone.height() - std::min(nbTranches, maxLignes) * ligne) / 2.0);
+        const QLocale fr(QLocale::French);
+        const QFontMetrics fm(font());
+        const double largeurValeur = std::min(150.0, largeurLegende * 0.5);
+        int dessinees = 0;
+        for (const Tranche &t : m_tranches) {
+            if (t.valeur <= 0) continue;
+            if (dessinees++ >= maxLignes) break;
+            p.setPen(Qt::NoPen);
+            p.setBrush(t.couleur);
+            p.drawEllipse(QRectF(lx, y + (ligne - 12) / 2.0, 12, 12));
+
+            p.setFont(font());
+            p.setPen(texte);
+            const double largeurNom = largeurLegende - 20 - largeurValeur;
+            p.drawText(QRectF(lx + 20, y, largeurNom, ligne), Qt::AlignVCenter | Qt::AlignLeft,
+                       fm.elidedText(t.nom, Qt::ElideRight, int(largeurNom) - 6));
+
+            p.setFont(gras);
+            p.drawText(QRectF(lx + 20 + largeurNom, y, largeurValeur, ligne), Qt::AlignVCenter | Qt::AlignRight,
+                       QString("%1%2  ·  %3 %").arg(fr.toString(t.valeur, 'f', m_decimales), m_unite,
+                                                    QString::number(100.0 * t.valeur / total, 'f', 0)));
+            y += ligne;
         }
     }
-}
+
+private:
+    QList<Tranche> m_tranches;
+    QString m_titre, m_centreHaut, m_centreBas, m_unite;
+    int m_decimales = 0;
+};
+
+}   // namespace
 
 // ====================================================================
 //  ModuleAtelier : constructeur
@@ -119,17 +220,83 @@ void GraphiqueAtelier::paintEvent(QPaintEvent *)
 ModuleAtelier::ModuleAtelier(Ui::HackTime *ihm, QWidget *fenetre)
     : QObject(fenetre), ui(ihm), m_fenetre(fenetre)
 {
-    // ----- graphique : remplace le widget vide de la carte « Ateliers par mois »
-    m_graphique = new GraphiqueAtelier;
-    if (auto *lay = qobject_cast<QVBoxLayout *>(ui->cardStatutAtelier->layout())) {
-        lay->replaceWidget(ui->statsChartAtelier, m_graphique);
-        ui->statsChartAtelier->hide();
-        ui->statsChartAtelier->deleteLater();
+    // ----- carte « Statistiques » : plus de barres, juste un résumé + un bouton qui ouvre la fenêtre des cercles
+    {
+        QFrame *carte = ui->cardStatutAtelier;
+        QLayout *lay = carte->layout();
+        const QList<QWidget *> enfants = carte->findChildren<QWidget *>();
+        for (QWidget *w : enfants)
+            if (w != ui->lblStats) w->hide();                 // ancien graphique, légende et « capacité moyenne »
+        for (int i = lay->count() - 1; i >= 0; --i) {
+            QLayoutItem *it = lay->itemAt(i);
+            if (it->widget() == ui->lblStats) continue;
+            delete lay->takeAt(i);                            // retire l'espace des anciens éléments
+        }
+        ui->lblStats->setText("📊  Statistiques");
+
+        m_resumeStats = new QLabel;
+        m_resumeStats->setWordWrap(true);
+        m_resumeStats->setStyleSheet("color:#6B7A99;");
+        m_btnStats = new QPushButton("📊   Voir les statistiques");
+        m_btnStats->setCursor(Qt::PointingHandCursor);
+        m_btnStats->setStyleSheet("QPushButton{background-color:#1665E8;color:white;border:none;}"
+                                  "QPushButton:hover{background-color:#0F52C2;color:white;}");
+        lay->addWidget(m_resumeStats);
+        lay->addWidget(m_btnStats);
+    }
+
+    // ----- export PDF supprimé : l'export Excel (.xlsx) le remplace et contient le bilan financier
+    ui->btnExportPdfAtelier->hide();
+    ui->btnExportPdfAtelier->deleteLater();
+    // le bouton Excel ouvre une fenêtre d'aperçu du classeur ; le téléchargement se fait depuis cette fenêtre
+    ui->btnExportExcelAtelier->setText("📊   Ouvrir Excel");
+    ui->btnExportExcelAtelier->setToolTip("Ouvrir la liste filtrée dans un aperçu Excel (dépenses, recettes, bénéfice) "
+                                          "avec un bouton pour la télécharger en .xlsx");
+
+    // ----- formulaire : statut modifiable + dépenses + recettes (lignes ajoutées sous la description)
+    {
+        auto etiquette = [](const QString &texte) {
+            auto *l = new QLabel(texte);
+            l->setStyleSheet("color:#6B7A99;font-weight:600;");
+            return l;
+        };
+        const QString styleChamp = "background-color:white;border:1px solid #D9E1EE;border-radius:8px;padding:7px 10px;";
+
+        m_statut = new QComboBox;
+        m_statut->addItem("Automatique (selon la date)", QString());
+        for (const QString &code : QStringList{"A_VENIR", "EN_COURS", "TERMINE"})
+            m_statut->addItem(libelleStatut(code), code);
+        m_statut->setToolTip("« Automatique » calcule le statut avec la date et la durée.\n"
+                             "Choisissez un statut pour le fixer vous-même.");
+
+        auto monnaie = [&](QDoubleSpinBox *&champ) {
+            champ = new QDoubleSpinBox;
+            champ->setRange(0.0, 99999999.99);
+            champ->setDecimals(2);
+            champ->setSingleStep(10.0);
+            champ->setSuffix(" DT");
+            champ->setGroupSeparatorShown(true);
+            champ->setStyleSheet("QDoubleSpinBox{" + styleChamp + "}");
+        };
+        monnaie(m_depenses);
+        monnaie(m_recettes);
+        m_depenses->setToolTip("Argent dépensé pour cet atelier (intervenant, matériel, salle...)");
+        m_recettes->setToolTip("Argent gagné grâce à cet atelier (inscriptions, sponsor...)");
+
+        QGridLayout *grille = ui->addFormLayoutAtelier;
+        grille->addWidget(etiquette("Statut"), 8, 0);
+        grille->addWidget(m_statut, 8, 1);
+        grille->addWidget(etiquette("Dépenses"), 9, 0);
+        grille->addWidget(m_depenses, 9, 1);
+        grille->addWidget(etiquette("Recettes"), 10, 0);
+        grille->addWidget(m_recettes, 10, 1);
     }
 
     // ----- tableau
     QTableWidget *t = ui->tableAtelier;
-    if (t->columnCount() < 8) t->setColumnCount(8);
+    if (t->columnCount() < 10) t->setColumnCount(10);
+    t->setHorizontalHeaderItem(8, new QTableWidgetItem("Dépenses"));
+    t->setHorizontalHeaderItem(9, new QTableWidgetItem("Recettes"));
     QHeaderView *h = t->horizontalHeader();
     h->setSectionResizeMode(QHeaderView::Interactive);
     h->setSectionResizeMode(1, QHeaderView::Stretch);   // Titre
@@ -141,6 +308,8 @@ ModuleAtelier::ModuleAtelier(Ui::HackTime *ihm, QWidget *fenetre)
     t->setColumnWidth(5, 100);
     t->setColumnWidth(6, 80);
     t->setColumnWidth(7, 100);
+    t->setColumnWidth(8, 100);
+    t->setColumnWidth(9, 100);
 
     // ----- filtres
     ui->fStatutAtelier->addItem("Tous", -1);
@@ -182,7 +351,7 @@ ModuleAtelier::ModuleAtelier(Ui::HackTime *ihm, QWidget *fenetre)
     connect(ui->btnReset, &QPushButton::clicked, this, &ModuleAtelier::reinitialiserFiltres);
     connect(ui->btnPrevAtelier, &QPushButton::clicked, this, &ModuleAtelier::pagePrecedente);
     connect(ui->btnNextAtelier, &QPushButton::clicked, this, &ModuleAtelier::pageSuivante);
-    connect(ui->btnExportPdfAtelier, &QPushButton::clicked, this, &ModuleAtelier::exporterPdf);
+    connect(m_btnStats, &QPushButton::clicked, this, &ModuleAtelier::ouvrirStatistiques);
     connect(ui->btnExportExcelAtelier, &QPushButton::clicked, this, &ModuleAtelier::exporterExcel);
 
     // la page relit la base à chaque affichage (les compétitions ont pu changer ailleurs)
@@ -352,6 +521,8 @@ void ModuleAtelier::remplirTable()
             ui->tableAtelier->setItem(r, 5, cellule(a.salle));
             ui->tableAtelier->setItem(r, 6, cellule(QString::number(a.capacite), Qt::AlignCenter));
             ui->tableAtelier->setItem(r, 7, st);
+            ui->tableAtelier->setItem(r, 8, cellule(texteMontant(a.depenses), Qt::AlignVCenter | Qt::AlignRight));
+            ui->tableAtelier->setItem(r, 9, cellule(texteMontant(a.recettes), Qt::AlignVCenter | Qt::AlignRight));
         }
     }
 
@@ -389,7 +560,7 @@ void ModuleAtelier::allerAuProchain()
     int id = 0;
     QDateTime meilleur;
     for (const InfoAtelier &a : std::as_const(m_all)) {
-        if (!a.debut.isValid() || a.fin() < now) continue;
+        if (!a.debut.isValid() || a.fin() < now || a.statut(now) == "Terminé") continue;
         if (id == 0 || a.debut < meilleur) {
             id = a.id;
             meilleur = a.debut;
@@ -477,20 +648,22 @@ void ModuleAtelier::voirDetails()
 {
     const InfoAtelier *a = atelierParId(idSelectionne());
     if (!a) return;
-    QMessageBox::information(m_fenetre, a->titre,
-        QString("<b>%1</b> (%2)<br><br>"
-                "<b>Compétition :</b> %3<br>"
-                "<b>Début :</b> %4<br>"
-                "<b>Fin :</b> %5<br>"
-                "<b>Durée :</b> %6<br>"
-                "<b>Salle :</b> %7<br>"
-                "<b>Capacité :</b> %8 places<br>"
-                "<b>Statut :</b> %9<br><br>%10")
-            .arg(a->titre.toHtmlEscaped(), a->code(), a->nomCompetition.toHtmlEscaped(),
-                 a->debut.toString("dd/MM/yyyy HH:mm"), a->fin().toString("dd/MM/yyyy HH:mm"),
-                 texteDuree(a->dureeMin), a->salle.toHtmlEscaped())
-            .arg(a->capacite)
-            .arg(a->statut(), a->description.toHtmlEscaped()));
+    const QString couleurBenefice = a->benefice() > 0.005 ? "#16A34A" : (a->benefice() < -0.005 ? "#D92D20" : "#B54708");
+    QStringList lignes;
+    lignes << QString("<b>%1</b> (%2)<br>").arg(a->titre.toHtmlEscaped(), a->code())
+           << QString("<b>Compétition :</b> %1").arg(a->nomCompetition.toHtmlEscaped())
+           << QString("<b>Début :</b> %1").arg(a->debut.toString("dd/MM/yyyy HH:mm"))
+           << QString("<b>Fin :</b> %1").arg(a->fin().toString("dd/MM/yyyy HH:mm"))
+           << QString("<b>Durée :</b> %1").arg(texteDuree(a->dureeMin))
+           << QString("<b>Salle :</b> %1").arg(a->salle.toHtmlEscaped())
+           << QString("<b>Capacité :</b> %1 places").arg(a->capacite)
+           << QString("<b>Statut :</b> %1%2").arg(a->statut(), a->statutManuel.isEmpty() ? QString(" (automatique)") : QString())
+           << QString("<b>Dépenses :</b> %1").arg(texteMontant(a->depenses))
+           << QString("<b>Recettes :</b> %1").arg(texteMontant(a->recettes))
+           << QString("<b>Bénéfice :</b> <span style='color:%1'><b>%2</b> (%3)</span><br>")
+                  .arg(couleurBenefice, texteMontant(a->benefice()), a->verdict())
+           << a->description.toHtmlEscaped();
+    QMessageBox::information(m_fenetre, a->titre, lignes.join("<br>"));
 }
 
 // ====================================================================
@@ -512,30 +685,171 @@ void ModuleAtelier::majKpis()
     ui->kpiAvenir->setText(QString::number(avenir));
 }
 
+// La carte « Statistiques » ne montre plus qu'un résumé : les cercles sont dans la fenêtre ouvrirStatistiques().
 void ModuleAtelier::majStatistiques()
 {
-    int annee = ui->fDateAtelier->currentData().toInt();
-    if (annee <= 0) annee = QDate::currentDate().year();
-
     const QDateTime now = QDateTime::currentDateTime();
-    QVector<int> parMois(12, 0);
-    int nAvenir = 0, nCours = 0, nTermine = 0, capacite = 0;
+    int nAvenir = 0, nCours = 0, nTermine = 0;
+    double depenses = 0, recettes = 0;
     for (const InfoAtelier &a : std::as_const(m_filtered)) {
-        if (a.debut.isValid() && a.debut.date().year() == annee) parMois[a.debut.date().month() - 1]++;
         const QString s = a.statut(now);
         if (s == "À venir") ++nAvenir;
         else if (s == "En cours") ++nCours;
         else ++nTermine;
-        capacite += a.capacite;
+        depenses += a.depenses;
+        recettes += a.recettes;
     }
-    m_graphique->setValeurs(parMois);
-    ui->lblStats->setText(QString("📈  Ateliers par mois – %1").arg(annee));
-    ui->legAvenir->setText(QString::number(nAvenir));
-    ui->legCoursAtelier->setText(QString::number(nCours));
-    ui->legTermine->setText(QString::number(nTermine));
-    ui->lblMoyenne->setText(m_filtered.isEmpty()
-        ? QString("Capacité moyenne : -")
-        : QString("Capacité moyenne : %1 places").arg(qRound(double(capacite) / m_filtered.size())));
+    if (m_filtered.isEmpty()) {
+        m_resumeStats->setText("Aucun atelier avec ces filtres.");
+        return;
+    }
+    m_resumeStats->setText(QString("%1 atelier(s) : %2 à venir · %3 en cours · %4 terminé(s)<br>"
+                                   "Dépenses %5 · Recettes %6 · Bénéfice <b>%7</b>")
+                               .arg(m_filtered.size()).arg(nAvenir).arg(nCours).arg(nTermine)
+                               .arg(texteMontant(depenses), texteMontant(recettes), texteMontant(recettes - depenses)));
+}
+
+// Fenêtre des statistiques : des cercles (statuts, mois, finances) sur la liste actuellement filtrée.
+void ModuleAtelier::ouvrirStatistiques()
+{
+    const QDateTime now = QDateTime::currentDateTime();
+    const QLocale fr(QLocale::French);
+
+    // ----- chiffres
+    int nStatut[3] = {0, 0, 0};                         // À venir, En cours, Terminé
+    int annee = ui->fDateAtelier->currentData().toInt();
+    if (annee <= 0) annee = QDate::currentDate().year();
+    int parMois[12] = {0};
+    QMap<QString, QPair<double, double>> parCompetition;   // nom -> (dépenses, recettes)
+    double depenses = 0, recettes = 0;
+    int rentables = 0, deficitaires = 0;
+    const InfoAtelier *meilleur = nullptr, *pire = nullptr;
+
+    for (const InfoAtelier &a : std::as_const(m_filtered)) {
+        const QString s = a.statut(now);
+        ++nStatut[s == "À venir" ? 0 : (s == "En cours" ? 1 : 2)];
+        if (a.debut.isValid() && a.debut.date().year() == annee) ++parMois[a.debut.date().month() - 1];
+        const QString comp = a.nomCompetition.isEmpty() ? QString("Sans compétition") : a.nomCompetition;
+        parCompetition[comp].first += a.depenses;
+        parCompetition[comp].second += a.recettes;
+        depenses += a.depenses;
+        recettes += a.recettes;
+        if (a.benefice() > 0.005) ++rentables;
+        else if (a.benefice() < -0.005) ++deficitaires;
+        if (!meilleur || a.benefice() > meilleur->benefice()) meilleur = &a;
+        if (!pire || a.benefice() < pire->benefice()) pire = &a;
+    }
+    const int total = m_filtered.size();
+
+    // ----- fenêtre
+    QDialog dlg(m_fenetre);
+    dlg.setWindowTitle("Statistiques des ateliers");
+    dlg.resize(1000, 640);
+    dlg.setStyleSheet("QDialog{background-color:#F4F7FC;}"
+                      "QTabWidget::pane{border:1px solid #E6ECF5;border-radius:10px;background:white;}"
+                      "QTabBar::tab{background:#EEF2F8;color:#6B7A99;padding:9px 18px;margin-right:4px;"
+                      "border-top-left-radius:8px;border-top-right-radius:8px;font-weight:600;}"
+                      "QTabBar::tab:selected{background:white;color:#1665E8;}"
+                      "QPushButton{background-color:white;color:#1B2A4A;border:1px solid #D9E1EE;border-radius:9px;"
+                      "padding:9px 16px;font-weight:600;}"
+                      "QPushButton:hover{border-color:#1665E8;color:#1665E8;}");
+    auto *racine = new QVBoxLayout(&dlg);
+    auto *titre = new QLabel(QString("<span style='font-size:18px;font-weight:800;color:#0B1630;'>📊  Statistiques des ateliers</span><br>"
+                                     "<span style='color:#6B7A99;'>%1 atelier(s) — liste actuellement filtrée</span>").arg(total));
+    racine->addWidget(titre);
+
+    auto *onglets = new QTabWidget;
+    racine->addWidget(onglets, 1);
+
+    // --- onglet 1 : statuts
+    {
+        auto *page = new QWidget;
+        auto *l = new QVBoxLayout(page);
+        auto *d = new DonutAtelier;
+        d->setDonnees({{"À venir", double(nStatut[0]), couleurStatut("À venir")},
+                       {"En cours", double(nStatut[1]), couleurStatut("En cours")},
+                       {"Terminé", double(nStatut[2]), couleurStatut("Terminé")}},
+                      "Répartition par statut", QString::number(total), "ateliers");
+        l->addWidget(d, 1);
+        onglets->addTab(page, "Statuts");
+    }
+    // --- onglet 2 : ateliers par mois
+    {
+        auto *page = new QWidget;
+        auto *l = new QVBoxLayout(page);
+        QList<DonutAtelier::Tranche> tranches;
+        int totalAnnee = 0;
+        for (int m = 0; m < 12; ++m) {
+            totalAnnee += parMois[m];
+            QString nom = fr.monthName(m + 1);
+            nom[0] = nom[0].toUpper();
+            tranches.append({nom, double(parMois[m]), couleurPalette(m)});
+        }
+        auto *d = new DonutAtelier;
+        d->setDonnees(tranches, QString("Ateliers par mois – %1").arg(annee), QString::number(totalAnnee), "ateliers");
+        l->addWidget(d, 1);
+        onglets->addTab(page, "Par mois");
+    }
+    // --- onglet 3 : finances (dépenses / recettes par compétition + bilan)
+    {
+        auto *page = new QWidget;
+        auto *l = new QVBoxLayout(page);
+        QList<DonutAtelier::Tranche> tDep, tRec;
+        int i = 0;
+        for (auto it = parCompetition.constBegin(); it != parCompetition.constEnd(); ++it, ++i) {
+            tDep.append({it.key(), it.value().first, couleurPalette(i)});
+            tRec.append({it.key(), it.value().second, couleurPalette(i)});
+        }
+        auto *ligne = new QHBoxLayout;
+        auto *dDep = new DonutAtelier;
+        dDep->setDonnees(tDep, "Dépenses par compétition", fr.toString(depenses, 'f', 0), "DT dépensés", " DT", 0);
+        auto *dRec = new DonutAtelier;
+        dRec->setDonnees(tRec, "Recettes par compétition", fr.toString(recettes, 'f', 0), "DT gagnés", " DT", 0);
+        ligne->addWidget(dDep);
+        ligne->addWidget(dRec);
+        l->addLayout(ligne, 1);
+
+        const double benefice = recettes - depenses;
+        const QString couleur = benefice > 0.005 ? "#16A34A" : (benefice < -0.005 ? "#D92D20" : "#B54708");
+        QString bilan = QString("Dépenses <b>%1</b> · Recettes <b>%2</b> · Bénéfice <b style='color:%3'>%4</b>")
+                            .arg(texteMontant(depenses), texteMontant(recettes), couleur, texteMontant(benefice));
+        if (depenses > 0) bilan += QString(" · Rendement <b style='color:%1'>%2 %</b>").arg(couleur, fr.toString(100.0 * benefice / depenses, 'f', 1));
+        bilan += QString("<br>%1 atelier(s) rentable(s) · %2 déficitaire(s) · %3 équilibré(s)")
+                     .arg(rentables).arg(deficitaires).arg(total - rentables - deficitaires);
+        if (meilleur && pire && total > 1)
+            bilan += QString("<br>Le plus rentable : <b>%1</b> (%2) · Le moins rentable : <b>%3</b> (%4)")
+                         .arg(meilleur->titre.toHtmlEscaped(), texteMontant(meilleur->benefice()),
+                              pire->titre.toHtmlEscaped(), texteMontant(pire->benefice()));
+        auto *lblBilan = new QLabel(bilan);
+        lblBilan->setWordWrap(true);
+        lblBilan->setTextFormat(Qt::RichText);
+        l->addWidget(lblBilan);
+        onglets->addTab(page, "Finances");
+    }
+
+    auto *boutons = new QHBoxLayout;
+    auto *btnPng = new QPushButton("Exporter l'onglet en PNG");
+    auto *btnFermer = new QPushButton("Fermer");
+    btnFermer->setStyleSheet("QPushButton{background-color:#1665E8;color:white;border:none;}"
+                             "QPushButton:hover{background-color:#0F52C2;color:white;}");
+    boutons->addWidget(btnPng);
+    boutons->addStretch();
+    boutons->addWidget(btnFermer);
+    racine->addLayout(boutons);
+
+    connect(btnPng, &QPushButton::clicked, &dlg, [&] {
+        const QString f = QFileDialog::getSaveFileName(
+            &dlg, "Exporter en PNG",
+            QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + "/statistiques_ateliers.png",
+            "Images PNG (*.png)");
+        if (f.isEmpty()) return;
+        if (onglets->currentWidget()->grab().save(f, "PNG"))
+            QMessageBox::information(&dlg, "Succès", "Image exportée avec succès !");
+        else
+            QMessageBox::critical(&dlg, "Erreur", "Impossible d'enregistrer l'image.");
+    });
+    connect(btnFermer, &QPushButton::clicked, &dlg, &QDialog::accept);
+    dlg.exec();
 }
 
 // ====================================================================
@@ -576,6 +890,10 @@ void ModuleAtelier::remplirFormulaire(const InfoAtelier &a, bool enModification)
     ui->aCap->setValue(a.capacite > 0 ? a.capacite : 30);
     ui->aSalleAtelier->setText(a.salle);
     ui->aDesc->setPlainText(a.description);
+    const int iStatut = m_statut->findData(a.statutManuel);
+    m_statut->setCurrentIndex(iStatut >= 0 ? iStatut : 0);
+    m_depenses->setValue(a.depenses);
+    m_recettes->setValue(a.recettes);
     majTitresFormulaire();
 }
 
@@ -587,6 +905,9 @@ void ModuleAtelier::viderFormulaire()
 void ModuleAtelier::formulairePreRempli()
 {
     m_edition = 0;                 // un atelier proposé par l'IA est toujours un nouvel atelier
+    m_statut->setCurrentIndex(0);  // statut automatique, montants à zéro (l'IA ne les connaît pas)
+    m_depenses->setValue(0);
+    m_recettes->setValue(0);
     ui->aErrAtelier->clear();
     ui->aConflictAtelier->clear();
     majTitresFormulaire();
@@ -604,6 +925,9 @@ InfoAtelier ModuleAtelier::lireFormulaire() const
     a.capacite = ui->aCap->value();
     a.salle = ui->aSalleAtelier->text().simplified();
     a.description = ui->aDesc->toPlainText().simplified();
+    a.statutManuel = m_statut->currentData().toString();
+    a.depenses = m_depenses->value();
+    a.recettes = m_recettes->value();
     return a;
 }
 
@@ -712,77 +1036,119 @@ void ModuleAtelier::supprimer()
 }
 
 // ====================================================================
-//  Exports (liste filtrée, toutes les pages)
+//  Excel (.xlsx) de la liste filtrée, toutes les pages : le bouton ouvre d'abord une fenêtre d'APERÇU du classeur
+//  (atelierapercu.h) ; le fichier n'est écrit que si l'utilisateur clique sur « Télécharger » dans cette fenêtre.
+//  Feuille « Ateliers » : une ligne par atelier avec dépenses, recettes, bénéfice, rendement, verdict.
+//  Feuille « Bilan par compétition » : mêmes totaux regroupés par compétition.
+//  Bénéfice = Recettes - Dépenses ; Rendement = Bénéfice / Dépenses ; Verdict = Rentable / Équilibré / Déficitaire.
+//  Ce sont de vraies formules Excel : si vous changez un montant dans le classeur, tout se recalcule.
 // ====================================================================
-void ModuleAtelier::exporterPdf()
-{
-    if (m_filtered.isEmpty()) {
-        message("Aucun atelier à exporter avec ces filtres.", true);
-        return;
-    }
-    QString chemin = QFileDialog::getSaveFileName(m_fenetre, "Exporter la liste en PDF",
-                                                  "ateliers-hacktime.pdf", "Document PDF (*.pdf)");
-    if (chemin.isEmpty()) return;
-    if (!chemin.endsWith(".pdf", Qt::CaseInsensitive)) chemin += ".pdf";
-
-    const QDateTime now = QDateTime::currentDateTime();
-    QString html = "<h2 style=\"color:#0b1b58;\">HackTime - Liste des ateliers</h2>";
-    html += QString("<p style=\"color:#65708b;\">%1 atelier(s) - exporté le %2</p>")
-                .arg(m_filtered.size()).arg(now.toString("dd/MM/yyyy HH:mm"));
-    html += "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"5\"><tr>";
-    for (const QString &e : QStringList{"ID", "Titre", "Compétition", "Date", "Durée", "Salle", "Capacité", "Statut"})
-        html += "<th align=\"left\" bgcolor=\"#1665E8\"><font color=\"#ffffff\">" + e + "</font></th>";
-    html += "</tr>";
-    for (int i = 0; i < m_filtered.size(); ++i) {
-        const InfoAtelier &a = m_filtered.at(i);
-        html += QString("<tr bgcolor=\"%1\"><td>%2</td><td>%3</td><td>%4</td><td>%5</td><td>%6</td><td>%7</td>"
-                        "<td>%8</td><td>%9</td></tr>")
-                    .arg(i % 2 == 0 ? "#f3f6fc" : "#ffffff", a.code(), a.titre.toHtmlEscaped(),
-                         a.nomCompetition.toHtmlEscaped(), a.debut.toString("dd/MM/yyyy HH:mm"),
-                         texteDuree(a.dureeMin), a.salle.toHtmlEscaped())
-                    .arg(a.capacite)
-                    .arg(a.statut(now));
-    }
-    html += "</table>";
-
-    QPrinter imprimante(QPrinter::HighResolution);
-    imprimante.setOutputFormat(QPrinter::PdfFormat);
-    imprimante.setOutputFileName(chemin);
-    imprimante.setPageLayout(QPageLayout(QPageSize(QPageSize::A4), QPageLayout::Landscape, QMarginsF(12, 12, 12, 12)));
-    QTextDocument doc;
-    doc.setHtml(html);
-    doc.print(&imprimante);
-    message("PDF exporté : " + chemin);
-}
-
 void ModuleAtelier::exporterExcel()
 {
+    using namespace AtelierXlsx;
     if (m_filtered.isEmpty()) {
         message("Aucun atelier à exporter avec ces filtres.", true);
         return;
     }
-    QString chemin = QFileDialog::getSaveFileName(m_fenetre, "Exporter la liste pour Excel",
-                                                  "ateliers-hacktime.csv", "Fichier Excel CSV (*.csv)");
-    if (chemin.isEmpty()) return;
-    if (!chemin.endsWith(".csv", Qt::CaseInsensitive)) chemin += ".csv";
-
     const QDateTime now = QDateTime::currentDateTime();
-    QStringList lignes;
-    lignes << QString("ID;Titre;Compétition;Date;Durée (min);Salle;Capacité;Statut;Description");
-    for (const InfoAtelier &a : std::as_const(m_filtered))
-        lignes << QStringList{champCsv(a.code()), champCsv(a.titre), champCsv(a.nomCompetition),
-                              champCsv(a.debut.toString("dd/MM/yyyy HH:mm")), QString::number(a.dureeMin),
-                              champCsv(a.salle), QString::number(a.capacite), champCsv(a.statut(now)),
-                              champCsv(a.description)}.join(";");
+    auto texte = [](const QString &t, int style = Normal) { return Cellule(t, style); };
+    auto nombre = [](double v, int style = Normal) { return Cellule(v, style); };
+    // verdict / rendement en formules Excel, à partir des cellules du bénéfice et des dépenses de la même ligne
+    auto formuleVerdict = [](const QString &benef) {
+        return QString("IF(%1>0.005,\"Rentable\",IF(%1<-0.005,\"Déficitaire\",\"Équilibré\"))").arg(benef);
+    };
+    auto verdictDe = [](double b) { return b > 0.005 ? QString("Rentable") : (b < -0.005 ? QString("Déficitaire") : QString("Équilibré")); };
+    auto cellRendement = [&](double dep, double benef, const QString &celDep, const QString &celBenef, int style) {
+        return Cellule(dep > 0 ? QVariant(benef / dep) : QVariant(QString()), style,
+                       QString("IF(%1=0,\"\",%2/%1)").arg(celDep, celBenef));
+    };
 
-    QFile fichier(chemin);
-    if (!fichier.open(QIODevice::WriteOnly)) {
-        message("Impossible d'écrire le fichier. Fermez-le dans Excel s'il est ouvert, puis réessayez.", true);
-        return;
+    // ---------------- feuille 1 : les ateliers
+    Feuille f1;
+    f1.nom = "Ateliers";
+    f1.largeurs = {9, 32, 26, 17, 11, 15, 15, 15, 12, 14};
+    f1.lignes << QList<Cellule>{texte("ID", Entete), texte("Titre", Entete), texte("Compétition", Entete),
+                                texte("Date", Entete), texte("Statut", Entete), texte("Dépenses", Entete),
+                                texte("Recettes", Entete), texte("Bénéfice", Entete), texte("Rendement", Entete),
+                                texte("Verdict", Entete)};
+    double totDep = 0, totRec = 0;
+    for (const InfoAtelier &a : std::as_const(m_filtered)) {
+        const int r = f1.lignes.size() + 1;                    // numéro de ligne Excel de cette ligne
+        const QString F = QString("F%1").arg(r), G = QString("G%1").arg(r), H = QString("H%1").arg(r);
+        f1.lignes << QList<Cellule>{texte(a.code()), texte(a.titre), texte(a.nomCompetition),
+                                    texte(a.debut.toString("dd/MM/yyyy HH:mm")), texte(a.statut(now), Centre),
+                                    nombre(a.depenses, Montant), nombre(a.recettes, Montant),
+                                    Cellule(a.benefice(), Montant, QString("%1-%2").arg(G, F)),
+                                    cellRendement(a.depenses, a.benefice(), F, H, Pourcent),
+                                    Cellule(a.verdict(), Centre, formuleVerdict(H))};
+        totDep += a.depenses;
+        totRec += a.recettes;
     }
-    fichier.write("\xEF\xBB\xBF");   // BOM UTF-8 : Excel affiche correctement les accents
-    fichier.write(lignes.join("\r\n").toUtf8());
-    fichier.write("\r\n");
-    fichier.close();
-    message("Liste exportée pour Excel : " + chemin);
+    const int derniere = f1.lignes.size();                     // dernière ligne de données
+    f1.lignesFiltre = derniere;
+    {
+        const int rt = derniere + 2;                           // ligne TOTAL (une ligne vide avant)
+        f1.lignes << QList<Cellule>();                         // ligne vide
+        const QString plageF = QString("F2:F%1").arg(derniere), plageG = QString("G2:G%1").arg(derniere);
+        const QString F = QString("F%1").arg(rt), G = QString("G%1").arg(rt), H = QString("H%1").arg(rt);
+        f1.lignes << QList<Cellule>{texte("TOTAL", TotalTexte), texte(QString("%1 atelier(s)").arg(m_filtered.size()), TotalTexte),
+                                    texte("", TotalTexte), texte("", TotalTexte), texte("", TotalTexte),
+                                    Cellule(totDep, TotalMontant, QString("SUM(%1)").arg(plageF)),
+                                    Cellule(totRec, TotalMontant, QString("SUM(%1)").arg(plageG)),
+                                    Cellule(totRec - totDep, TotalMontant, QString("%1-%2").arg(G, F)),
+                                    cellRendement(totDep, totRec - totDep, F, H, TotalPourcent),
+                                    Cellule(verdictDe(totRec - totDep), TotalTexte, formuleVerdict(H))};
+        int priorite = 1;
+        f1.apresDonnees = reglesSigne(QString("H2:H%1 H%2").arg(derniere).arg(rt), priorite)
+                        + reglesVerdict(QString("J2:J%1 J%2").arg(derniere).arg(rt), priorite);
+    }
+
+    // ---------------- feuille 2 : bilan par compétition
+    struct Ligne { QString nom; int n = 0; double dep = 0, rec = 0; };
+    QMap<QString, Ligne> parComp;
+    for (const InfoAtelier &a : std::as_const(m_filtered)) {
+        const QString nom = a.nomCompetition.isEmpty() ? QString("Sans compétition") : a.nomCompetition;
+        Ligne &l = parComp[nom];
+        l.nom = nom;
+        ++l.n;
+        l.dep += a.depenses;
+        l.rec += a.recettes;
+    }
+    Feuille f2;
+    f2.nom = "Bilan par compétition";
+    f2.largeurs = {32, 11, 15, 15, 15, 12, 14};
+    f2.lignes << QList<Cellule>{texte("Compétition", Entete), texte("Ateliers", Entete), texte("Dépenses", Entete),
+                                texte("Recettes", Entete), texte("Bénéfice", Entete), texte("Rendement", Entete),
+                                texte("Verdict", Entete)};
+    for (const Ligne &l : std::as_const(parComp)) {
+        const int r = f2.lignes.size() + 1;
+        const QString C = QString("C%1").arg(r), D = QString("D%1").arg(r), E = QString("E%1").arg(r);
+        const double b = l.rec - l.dep;
+        f2.lignes << QList<Cellule>{texte(l.nom), nombre(l.n, Centre), nombre(l.dep, Montant), nombre(l.rec, Montant),
+                                    Cellule(b, Montant, QString("%1-%2").arg(D, C)),
+                                    cellRendement(l.dep, b, C, E, Pourcent),
+                                    Cellule(verdictDe(b), Centre, formuleVerdict(E))};
+    }
+    const int derniere2 = f2.lignes.size();
+    f2.lignesFiltre = derniere2;
+    {
+        const int rt = derniere2 + 2;
+        f2.lignes << QList<Cellule>();
+        const QString C = QString("C%1").arg(rt), D = QString("D%1").arg(rt), E = QString("E%1").arg(rt);
+        f2.lignes << QList<Cellule>{texte("TOTAL", TotalTexte),
+                                    Cellule(int(m_filtered.size()), TotalTexte, QString("SUM(B2:B%1)").arg(derniere2)),
+                                    Cellule(totDep, TotalMontant, QString("SUM(C2:C%1)").arg(derniere2)),
+                                    Cellule(totRec, TotalMontant, QString("SUM(D2:D%1)").arg(derniere2)),
+                                    Cellule(totRec - totDep, TotalMontant, QString("%1-%2").arg(D, C)),
+                                    cellRendement(totDep, totRec - totDep, C, E, TotalPourcent),
+                                    Cellule(verdictDe(totRec - totDep), TotalTexte, formuleVerdict(E))};
+        int priorite = 1;
+        f2.apresDonnees = reglesSigne(QString("E2:E%1 E%2").arg(derniere2).arg(rt), priorite)
+                        + reglesVerdict(QString("G2:G%1 G%2").arg(derniere2).arg(rt), priorite);
+    }
+
+    // aperçu du classeur : le bouton « Télécharger » de la fenêtre écrit le fichier .xlsx
+    const QString resume = QString("%1 atelier(s)  ·  2 feuilles  ·  aperçu avant téléchargement").arg(m_filtered.size());
+    afficherApercu(m_fenetre, {f1, f2}, "Ateliers_HackTime.xlsx", resume,
+                   [this](const QString &msg, bool erreur) { message(msg, erreur); });
 }

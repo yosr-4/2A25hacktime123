@@ -1,7 +1,8 @@
 // =====================================================================
 //  Module « Gestion des ateliers » : logique de la page pageAteliers de hacktime.ui
-//  (CRUD Oracle, recherche, filtres, tri, pagination, KPI, détails, statistiques,
-//  exports PDF / Excel). Les widgets de la page portent le suffixe « Atelier »
+//  (CRUD Oracle, recherche, filtres, tri, pagination, KPI, détails, statut modifiable,
+//  dépenses / recettes, fenêtre de statistiques en cercles, aperçu Excel .xlsx avec bilan financier et bouton de téléchargement).
+//  Les widgets de la page portent le suffixe « Atelier »
 //  (tableAtelier, searchAtelier, btnSaveAtelier...).
 //  Création : HackTime::initAtelier() -> new ModuleAtelier(ui, this)
 //  Accès aux données : atelierdata.h (table ATELIER) et Competition::lister().
@@ -17,24 +18,14 @@
 #include <QVector>
 #include <QWidget>
 
+class QComboBox;
+class QDoubleSpinBox;
 class QEvent;
+class QLabel;
+class QPushButton;
 class QTimer;
 
 namespace Ui { class HackTime; }
-
-// Histogramme « ateliers par mois » (remplace le widget vide statsChartAtelier)
-class GraphiqueAtelier : public QWidget
-{
-public:
-    explicit GraphiqueAtelier(QWidget *parent = nullptr);
-    void setValeurs(const QVector<int> &parMois);   // 12 valeurs, janvier -> décembre
-
-protected:
-    void paintEvent(QPaintEvent *) override;
-
-private:
-    QVector<int> m_valeurs;
-};
 
 class ModuleAtelier : public QObject
 {
@@ -63,8 +54,8 @@ private slots:
     void reinitialiserFiltres();
     void pagePrecedente();
     void pageSuivante();
-    void exporterPdf();
-    void exporterExcel();
+    void ouvrirStatistiques();        // fenêtre des statistiques (cercles)
+    void exporterExcel();             // ouvre l'aperçu du classeur .xlsx (liste + bilan) ; téléchargement depuis la fenêtre
 
 private:
     void rafraichir(int idASelectionner = 0);
@@ -85,7 +76,12 @@ private:
 
     Ui::HackTime *ui;
     QWidget *m_fenetre;
-    GraphiqueAtelier *m_graphique = nullptr;
+    // widgets ajoutés par le code (absents de hacktime.ui)
+    QComboBox *m_statut = nullptr;          // statut modifiable (Automatique / À venir / En cours / Terminé)
+    QDoubleSpinBox *m_depenses = nullptr;   // argent dépensé (DT)
+    QDoubleSpinBox *m_recettes = nullptr;   // argent gagné (DT)
+    QPushButton *m_btnStats = nullptr;      // ouvre la fenêtre des statistiques
+    QLabel *m_resumeStats = nullptr;        // résumé sous le titre de la carte « Statistiques »
     QTimer *m_timerMessage = nullptr;
     QString m_sousTitre;
 

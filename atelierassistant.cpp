@@ -3,6 +3,8 @@
 
 #include <QBoxLayout>
 #include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QDateTimeEdit>
 #include <QFrame>
 #include <QGridLayout>
@@ -81,6 +83,7 @@ DialogAssistantAtelier::DialogAssistantAtelier(QWidget *parent) : QDialog(parent
     connect(m_engine, &AssistantEngine::reponse, this, &DialogAssistantAtelier::surReponse);
     connect(m_engine, &AssistantEngine::erreur, this, &DialogAssistantAtelier::surErreur);
     connect(m_engine, &AssistantEngine::proposition, this, &DialogAssistantAtelier::surProposition);
+    connect(m_engine, &AssistantEngine::statut, this, &DialogAssistantAtelier::surStatut);
 
     construireInterface();
     majEtat();
@@ -109,10 +112,10 @@ void DialogAssistantAtelier::construireInterface()
     colonne->addWidget(m_etat);
     hl->addLayout(colonne);
     hl->addStretch();
-    m_btnCle = new QPushButton("🔑  Clé API");
+    m_btnCle = new QPushButton("⚙️  Réglages IA");
     m_btnCle->setObjectName("enteteBtn");
     m_btnCle->setCursor(Qt::PointingHandCursor);
-    m_btnCle->setToolTip("Activer l'IA avec votre clé API Anthropic (sinon : mode hors-ligne)");
+    m_btnCle->setToolTip("Choisir le service d'IA : gratuit (Pollinations, Ollama), clé gratuite, Anthropic ou hors-ligne");
     m_btnNouvelle = new QPushButton("🗑  Nouvelle discussion");
     m_btnNouvelle->setObjectName("enteteBtn");
     m_btnNouvelle->setCursor(Qt::PointingHandCursor);
@@ -194,7 +197,7 @@ void DialogAssistantAtelier::construireInterface()
     for (QPushButton *b : findChildren<QPushButton *>()) b->setAutoDefault(false);
     connect(m_saisie, &QLineEdit::returnPressed, this, &DialogAssistantAtelier::envoyer);
     connect(m_btnEnvoyer, &QPushButton::clicked, this, &DialogAssistantAtelier::envoyer);
-    connect(m_btnCle, &QPushButton::clicked, this, &DialogAssistantAtelier::choisirCle);
+    connect(m_btnCle, &QPushButton::clicked, this, &DialogAssistantAtelier::reglagesIA);
     connect(m_btnNouvelle, &QPushButton::clicked, this, &DialogAssistantAtelier::nouvelleConversation);
     connect(m_btnAjouter, &QPushButton::clicked, this, &DialogAssistantAtelier::ajouterALaBase);
     connect(m_btnPre, &QPushButton::clicked, this, &DialogAssistantAtelier::preRemplir);
@@ -203,13 +206,8 @@ void DialogAssistantAtelier::construireInterface()
 
 void DialogAssistantAtelier::majEtat()
 {
-    if (AssistantEngine::iaActive()) {
-        m_etat->setText("● IA connectée · " + AssistantEngine::nomModele());
-        m_etat->setStyleSheet("color:#4ADE80;");
-    } else {
-        m_etat->setText("● Mode hors-ligne (sans IA)");
-        m_etat->setStyleSheet("color:#FBBF24;");
-    }
+    m_etat->setText("● " + AssistantEngine::libelleMode());
+    m_etat->setStyleSheet(AssistantEngine::iaActive() ? "color:#4ADE80;" : "color:#FBBF24;");
 }
 
 void DialogAssistantAtelier::bienvenue()
@@ -217,9 +215,26 @@ void DialogAssistantAtelier::bienvenue()
     QString t = "Bonjour 👋 Je suis l'assistant du module **Ateliers**. Je peux répondre à vos questions sur le "
                 "planning, repérer les **conflits de salle** et vous **proposer de nouveaux ateliers** "
                 "(vous validez toujours avant tout enregistrement).";
-    if (!AssistantEngine::iaActive())
+    const QString f = AssistantEngine::fournisseurActif();
+    switch (AssistantEngine::mode()) {
+    case AssistantEngine::Mode::HorsLigne:
         t += "\n\nℹ️ L'IA n'est pas activée : je réponds pour l'instant aux questions simples (hors-ligne). "
-             "Cliquez sur **🔑 Clé API** pour l'activer.";
+             "Cliquez sur **⚙️ Réglages IA** pour l'activer (gratuit : Pollinations ou Ollama).";
+        break;
+    case AssistantEngine::Mode::Compatible:
+        if (f == "pollinations")
+            t += "\n\n🌐 **IA gratuite en ligne** (Pollinations, sans compte ni clé). Le service accepte **une question "
+                 "toutes les ~45 secondes** : j'attends tout seul entre deux questions. Vos questions et la liste des ateliers "
+                 "et des compétitions sont envoyées à ce service (jamais les participants, les employés ni les mots de passe). "
+                 "Pour une IA sans limite qui reste sur votre PC : **⚙️ Réglages IA → Ollama**.";
+        else if (f == "ollama")
+            t += "\n\n💻 **IA locale (Ollama)** : gratuite et illimitée, tout reste sur votre ordinateur.";
+        else
+            t += "\n\n🌐 **IA en ligne** : vos questions et la liste des ateliers et des compétitions sont envoyées au service choisi.";
+        break;
+    case AssistantEngine::Mode::Anthropic:
+        break;
+    }
     ajouterMessage(Assistant, markdownVersHtml(t));
 }
 
@@ -251,7 +266,10 @@ void DialogAssistantAtelier::rafraichirChat()
         }
     }
     if (m_attente)
-        h += bulle("#F1F4FA", "#6B7A99", "⏳ <i>L'assistant réfléchit…</i>", false);
+        h += bulle("#F1F4FA", "#6B7A99",
+                   m_texteAttente.isEmpty() ? QString("⏳ <i>L'assistant réfléchit…</i>")
+                                            : "⏳ <i>" + echapper(m_texteAttente) + "</i>",
+                   false);
     h += "</body></html>";
 
     m_chat->setHtml(h);
@@ -264,6 +282,7 @@ void DialogAssistantAtelier::attente(bool actif)
     m_saisie->setEnabled(!actif);
     m_btnEnvoyer->setEnabled(!actif);
     for (QPushButton *b : std::as_const(m_puces)) b->setEnabled(!actif);
+    if (!actif) m_texteAttente.clear();
     rafraichirChat();
     if (!actif) m_saisie->setFocus();
 }
@@ -303,22 +322,144 @@ void DialogAssistantAtelier::nouvelleConversation()
     bienvenue();
 }
 
-void DialogAssistantAtelier::choisirCle()
+void DialogAssistantAtelier::surStatut(const QString &texte)
 {
-    bool ok = false;
-    const QString cle = QInputDialog::getText(
-        this, "Clé API",
-        "Collez votre clé API Anthropic pour activer l'IA.\n"
-        "Elle est enregistrée sur cet ordinateur uniquement (ne la partagez pas, ne la mettez pas dans Git).\n"
-        "Laissez vide pour la supprimer et revenir en mode hors-ligne.",
-        QLineEdit::Password, QString(), &ok);
-    if (!ok) return;
-    AssistantEngine::enregistrerCleApi(cle);
+    m_texteAttente = texte;
+    if (m_attente) rafraichirChat();
+}
+
+// choix du service d'IA : gratuit sans compte (Pollinations), gratuit sur le PC (Ollama), service à clé gratuite, Anthropic, hors-ligne
+void DialogAssistantAtelier::reglagesIA()
+{
+    const Reglages r = AssistantEngine::reglages();
+
+    QDialog d(this);
+    d.setWindowTitle("Réglages de l'IA");
+    d.setMinimumWidth(600);
+    d.setStyleSheet("QDialog { background:#FFFFFF; }"
+                    "QWidget { font-family:'Segoe UI','Inter','Noto Sans',sans-serif; font-size:13px; color:#1B2A4A; }"
+                    "QComboBox, QLineEdit { background:white; border:1px solid #D9E1EE; border-radius:8px; padding:7px 10px; }"
+                    "QComboBox:focus, QLineEdit:focus { border:1px solid #1665E8; }"
+                    "QPushButton { background:#1665E8; color:white; border:none; border-radius:8px; padding:8px 18px; font-weight:700; }"
+                    "QPushButton:hover { background:#0F52C2; }"
+                    "QPushButton#annuler { background:#F1F4FA; color:#334155; }");
+    auto *lay = new QVBoxLayout(&d);
+    lay->setSpacing(12);
+
+    auto *choix = new QComboBox;
+    choix->addItem("🌐  Gratuit en ligne : Pollinations (sans compte, sans clé)", "pollinations");
+    choix->addItem("💻  Gratuit sur mon PC : Ollama (sans compte, sans limite)", "ollama");
+    choix->addItem("🔓  Service en ligne compatible OpenAI (Groq, OpenRouter… clé gratuite)", "compatible");
+    choix->addItem("🤖  Anthropic (clé API payante)", "anthropic");
+    choix->addItem("📴  Hors-ligne (sans IA)", "horsligne");
+    const int courant = choix->findData(AssistantEngine::fournisseurActif());
+    choix->setCurrentIndex(courant >= 0 ? courant : 0);
+
+    auto *aide = new QLabel;
+    aide->setWordWrap(true);
+    aide->setTextFormat(Qt::RichText);
+    aide->setStyleSheet("background:#F3F6FB; border-radius:8px; padding:10px; color:#334155;");
+
+    auto *form = new QFormLayout;
+    auto *url = new QLineEdit;
+    auto *modele = new QLineEdit;
+    auto *cle = new QLineEdit;
+    cle->setEchoMode(QLineEdit::Password);
+    form->addRow("Adresse (URL) :", url);
+    form->addRow("Modèle :", modele);
+    form->addRow("Clé API :", cle);
+
+    auto *boutons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    boutons->button(QDialogButtonBox::Ok)->setText("Enregistrer");
+    boutons->button(QDialogButtonBox::Cancel)->setText("Annuler");
+    boutons->button(QDialogButtonBox::Cancel)->setObjectName("annuler");
+
+    lay->addWidget(new QLabel("Choisissez le service d'IA de l'assistant :"));
+    lay->addWidget(choix);
+    lay->addWidget(aide);
+    lay->addLayout(form);
+    lay->addWidget(boutons);
+
+    auto majChamps = [&]() {
+        const QString p = choix->currentData().toString();
+        const bool avecUrl = (p == "ollama" || p == "compatible");
+        form->setRowVisible(url, avecUrl);
+        form->setRowVisible(modele, avecUrl || p == "anthropic");
+        form->setRowVisible(cle, p == "compatible" || p == "anthropic");
+        url->setPlaceholderText(QString());
+        modele->setPlaceholderText(QString());
+        cle->setPlaceholderText(QString());
+
+        if (p == "pollinations") {
+            aide->setText("<b>Gratuit, sans compte ni clé.</b> Limite du service : <b>une question toutes les ~45 secondes</b> "
+                          "(l'assistant attend tout seul), partagée par tous les ordinateurs d'un même réseau. Service « best effort » : "
+                          "aucune garantie de disponibilité. Vos questions et la liste des ateliers et des compétitions sont envoyées à ce "
+                          "service (jamais les participants, les employés ni les mots de passe).");
+        } else if (p == "ollama") {
+            url->setText(r.urlOllama);
+            modele->setText(r.modeleOllama);
+            cle->clear();
+            aide->setText("<b>Gratuit, sur votre PC, sans compte ni limite.</b> Rien ne quitte votre ordinateur.<br>"
+                          "1) Installez Ollama (ollama.com).<br>"
+                          "2) Dans un terminal : <code>ollama pull qwen2.5:7b</code> (ou <code>qwen2.5:3b</code> si le PC est modeste).<br>"
+                          "3) Laissez Ollama lancé, puis enregistrez.");
+        } else if (p == "compatible") {
+            url->setText(r.urlCompatible);
+            modele->setText(r.modeleCompatible);
+            cle->setText(r.cleCompatible);
+            url->setPlaceholderText("https://api.groq.com/openai/v1/chat/completions");
+            modele->setPlaceholderText("nom du modèle (voir le site du service)");
+            aide->setText("Tout service qui accepte le format OpenAI <code>/v1/chat/completions</code> : Groq, OpenRouter (modèles gratuits)… "
+                          "Créez un compte et une clé gratuite sur leur site (en général sans carte bancaire), puis collez l'adresse complète, "
+                          "le nom du modèle et la clé. Exemples : <code>https://api.groq.com/openai/v1/chat/completions</code> · "
+                          "<code>https://openrouter.ai/api/v1/chat/completions</code>");
+        } else if (p == "anthropic") {
+            modele->setText(r.modeleAnthropic);
+            cle->clear();
+            cle->setPlaceholderText(r.cleAnthropicPresente ? "(clé déjà enregistrée : laisser vide pour la garder)"
+                                                           : "Collez votre clé API Anthropic");
+            aide->setText("API <b>payante</b> d'Anthropic (clé créée dans la console Anthropic). La clé est enregistrée sur cet ordinateur "
+                          "uniquement : ne la mettez jamais dans le code ni dans Git. La variable d'environnement ANTHROPIC_API_KEY, "
+                          "si elle existe, est prioritaire.");
+        } else {
+            aide->setText("<b>Aucun envoi sur Internet.</b> L'assistant répond seulement aux questions simples : prochain atelier, "
+                          "conflits de salle, ateliers du jour, salles libres, résumé du planning.");
+        }
+        d.adjustSize();
+    };
+    connect(choix, &QComboBox::currentIndexChanged, &d, [majChamps](int) { majChamps(); });
+    connect(boutons, &QDialogButtonBox::rejected, &d, &QDialog::reject);
+    connect(boutons, &QDialogButtonBox::accepted, &d, [&]() {
+        const QString p = choix->currentData().toString();
+        if ((p == "ollama" || p == "compatible") && (url->text().trimmed().isEmpty() || modele->text().trimmed().isEmpty())) {
+            QMessageBox::warning(&d, "Réglages de l'IA", "Renseignez l'adresse (URL) et le modèle.");
+            return;
+        }
+        if (p == "anthropic" && cle->text().trimmed().isEmpty() && !r.cleAnthropicPresente) {
+            QMessageBox::warning(&d, "Réglages de l'IA", "Collez votre clé API Anthropic.");
+            return;
+        }
+        d.accept();
+    });
+    majChamps();
+    if (d.exec() != QDialog::Accepted) return;
+
+    Reglages n = r;
+    n.fournisseur = choix->currentData().toString();
+    if (n.fournisseur == "ollama") {
+        n.urlOllama = url->text().trimmed();
+        n.modeleOllama = modele->text().trimmed();
+    } else if (n.fournisseur == "compatible") {
+        n.urlCompatible = url->text().trimmed();
+        n.modeleCompatible = modele->text().trimmed();
+        n.cleCompatible = cle->text().trimmed();
+    } else if (n.fournisseur == "anthropic") {
+        n.modeleAnthropic = modele->text().trimmed();
+    }
+    AssistantEngine::enregistrerReglages(n, n.fournisseur == "anthropic" ? cle->text() : QString());
+    m_engine->appliquerReglages();
     majEtat();
-    QString msg = cle.trimmed().isEmpty() ? "Clé supprimée : mode hors-ligne." : "Clé enregistrée : l'IA est activée. Posez votre question !";
-    if (!qEnvironmentVariable("ANTHROPIC_API_KEY").trimmed().isEmpty())
-        msg += " (La variable d'environnement ANTHROPIC_API_KEY est définie : elle reste prioritaire.)";
-    ajouterMessage(Info, echapper(msg));
+    ajouterMessage(Info, echapper("Réglages enregistrés : " + AssistantEngine::libelleMode() + "."));
 }
 
 // ---------------------------------------------------------------- proposition d'atelier

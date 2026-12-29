@@ -33,10 +33,42 @@ static int enMinutes(const QVariant &v)
     return m.hasMatch() ? m.captured(1).toInt() : 60;
 }
 
+// statut vide -> NULL en base (statut automatique)
+static QVariant valeurStatut(const InfoAtelier &a)
+{
+    return a.statutManuel.isEmpty() ? QVariant(QMetaType::fromType<QString>()) : QVariant(a.statutManuel);
+}
+
 static QString cleSalle(const QString &s) { return s.simplified().toLower(); }
+
+QString libelleStatut(const QString &code)
+{
+    if (code == "A_VENIR") return "À venir";
+    if (code == "EN_COURS") return "En cours";
+    if (code == "TERMINE") return "Terminé";
+    return QString();
+}
+
+QString codeStatut(const QString &libelle)
+{
+    if (libelle == "À venir") return "A_VENIR";
+    if (libelle == "En cours") return "EN_COURS";
+    if (libelle == "Terminé") return "TERMINE";
+    return QString();
+}
+
+QString InfoAtelier::verdict() const
+{
+    const double b = benefice();
+    if (b > 0.005) return "Rentable";
+    if (b < -0.005) return "Déficitaire";
+    return "Équilibré";
+}
 
 QString InfoAtelier::statut(const QDateTime &maintenant) const
 {
+    const QString manuel = libelleStatut(statutManuel);
+    if (!manuel.isEmpty()) return manuel;                 // statut modifié à la main
     if (!debut.isValid() || maintenant < debut) return "À venir";
     if (maintenant <= fin()) return "En cours";
     return "Terminé";
@@ -48,11 +80,15 @@ QList<InfoAtelier> chargerAteliers(QString *erreur)
     QList<InfoAtelier> out;
     QSqlQuery q;
     q.prepare("SELECT A.ID_ATELIER, A.TITRE, A.DESCRIPTION, A.DATE_ATELIER, A.DUREE, A.SALLE, "
-              "A.CAPACITE, A.ID_COMPETITION, C.NOM "
+              "A.CAPACITE, A.ID_COMPETITION, C.NOM, A.STATUT, NVL(A.DEPENSES, 0), NVL(A.RECETTES, 0) "
               "FROM ATELIER A LEFT JOIN COMPETITION C ON C.ID_COMPETITION = A.ID_COMPETITION "
               "ORDER BY A.DATE_ATELIER, A.ID_ATELIER");
     if (!q.exec()) {
-        if (erreur) *erreur = q.lastError().text();
+        if (erreur) {
+            *erreur = q.lastError().text();
+            if (erreur->contains("ORA-00904"))   // colonne inconnue : la migration n'a pas été lancée
+                *erreur += "\n(Exécutez d'abord atelier_finances_statut.sql dans SQL Developer.)";
+        }
         return out;
     }
     while (q.next()) {
@@ -66,6 +102,10 @@ QList<InfoAtelier> chargerAteliers(QString *erreur)
         a.capacite = q.value(6).toInt();
         a.idCompetition = q.value(7).toInt();
         a.nomCompetition = q.value(8).toString().trimmed();
+        const QString code = q.value(9).toString().trimmed();
+        a.statutManuel = libelleStatut(code).isEmpty() ? QString() : code;   // inconnu -> automatique
+        a.depenses = q.value(10).toDouble();
+        a.recettes = q.value(11).toDouble();
         out.append(a);
     }
     return out;
@@ -137,6 +177,9 @@ QString verifierSaisie(const InfoAtelier &a)
     if (a.salle.size() > 50) return "Le nom de la salle ne doit pas dépasser 50 caractères.";
     if (a.description.size() > 500) return "La description ne doit pas dépasser 500 caractères.";
     if (a.capacite < 1 || a.capacite > 9999) return "La capacité doit être comprise entre 1 et 9999.";
+    if (a.depenses < 0 || a.depenses > 99999999.99) return "Les dépenses doivent être comprises entre 0 et 99 999 999,99 DT.";
+    if (a.recettes < 0 || a.recettes > 99999999.99) return "Les recettes doivent être comprises entre 0 et 99 999 999,99 DT.";
+    if (!a.statutManuel.isEmpty() && libelleStatut(a.statutManuel).isEmpty()) return "Le statut choisi est invalide.";
     return QString();
 }
 
@@ -152,8 +195,8 @@ bool ajouterAtelier(InfoAtelier &a, QString *erreur)
 
     QSqlQuery q;
     q.prepare("INSERT INTO ATELIER (ID_ATELIER, TITRE, DESCRIPTION, DATE_ATELIER, DUREE, SALLE, "
-              "CAPACITE, ID_COMPETITION) "
-              "VALUES (:id, :titre, :descr, :date, :duree, :salle, :cap, :comp)");
+              "CAPACITE, ID_COMPETITION, STATUT, DEPENSES, RECETTES) "
+              "VALUES (:id, :titre, :descr, :date, :duree, :salle, :cap, :comp, :statut, :dep, :rec)");
     q.bindValue(":id", a.id);
     q.bindValue(":titre", a.titre.simplified().left(100));
     q.bindValue(":descr", a.description.simplified().left(500));   // DESCRIPTION VARCHAR2(500)
@@ -162,6 +205,9 @@ bool ajouterAtelier(InfoAtelier &a, QString *erreur)
     q.bindValue(":salle", a.salle.simplified().left(50));
     q.bindValue(":cap", a.capacite);
     q.bindValue(":comp", a.idCompetition);
+    q.bindValue(":statut", valeurStatut(a));
+    q.bindValue(":dep", a.depenses);
+    q.bindValue(":rec", a.recettes);
     if (!q.exec()) {
         if (erreur) *erreur = q.lastError().text();
         return false;
@@ -173,7 +219,8 @@ bool modifierAtelier(const InfoAtelier &a, QString *erreur)
 {
     QSqlQuery q;
     q.prepare("UPDATE ATELIER SET TITRE = :titre, DESCRIPTION = :descr, DATE_ATELIER = :date, "
-              "DUREE = :duree, SALLE = :salle, CAPACITE = :cap, ID_COMPETITION = :comp "
+              "DUREE = :duree, SALLE = :salle, CAPACITE = :cap, ID_COMPETITION = :comp, "
+              "STATUT = :statut, DEPENSES = :dep, RECETTES = :rec "
               "WHERE ID_ATELIER = :id");
     q.bindValue(":titre", a.titre.simplified().left(100));
     q.bindValue(":descr", a.description.simplified().left(500));
@@ -182,6 +229,9 @@ bool modifierAtelier(const InfoAtelier &a, QString *erreur)
     q.bindValue(":salle", a.salle.simplified().left(50));
     q.bindValue(":cap", a.capacite);
     q.bindValue(":comp", a.idCompetition);
+    q.bindValue(":statut", valeurStatut(a));
+    q.bindValue(":dep", a.depenses);
+    q.bindValue(":rec", a.recettes);
     q.bindValue(":id", a.id);
     if (!q.exec()) {
         if (erreur) *erreur = q.lastError().text();

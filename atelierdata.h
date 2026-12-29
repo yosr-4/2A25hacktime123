@@ -4,8 +4,10 @@
 //  via Competition::lister() du module Compétitions : rien n'est dupliqué).
 //    ATELIER (ID_ATELIER NUMBER PK, TITRE VARCHAR2(100) NOT NULL, DESCRIPTION VARCHAR2(500),
 //             DATE_ATELIER DATE NOT NULL, DUREE NUMBER(4) > 0, SALLE VARCHAR2(50),
-//             CAPACITE NUMBER(4) > 0, #ID_COMPETITION NOT NULL  ON DELETE CASCADE)
-//    DUREE = minutes
+//             CAPACITE NUMBER(4) > 0, #ID_COMPETITION NOT NULL  ON DELETE CASCADE,
+//             STATUT VARCHAR2(20) (A_VENIR / EN_COURS / TERMINE, NULL = automatique),
+//             DEPENSES NUMBER(10,2) >= 0, RECETTES NUMBER(10,2) >= 0)      <- atelier_finances_statut.sql
+//    DUREE = minutes ; DEPENSES / RECETTES en DT
 //  Ce fichier ne dépend d'aucun autre module (sauf competition.h).
 // =====================================================================
 #ifndef ATELIERDATA_H
@@ -26,12 +28,23 @@ struct InfoAtelier
     int dureeMin = 60;
     int capacite = 0;
     int idCompetition = 0;
+    QString statutManuel;           // « A_VENIR » / « EN_COURS » / « TERMINE » ; vide = automatique (date + durée)
+    double depenses = 0;            // argent dépensé pour l'atelier (DT)
+    double recettes = 0;            // argent gagné grâce à l'atelier (DT)
 
     QDateTime fin() const { return debut.addSecs(qint64(dureeMin) * 60); }
     QString code() const { return QString("A-%1").arg(id, 3, 10, QChar('0')); }
     // « À venir », « En cours » ou « Terminé » (calculé avec la date et la durée)
+    // Le statut choisi à la main (statutManuel) l'emporte ; sinon il est calculé avec la date et la durée.
     QString statut(const QDateTime &maintenant = QDateTime::currentDateTime()) const;
+    double benefice() const { return recettes - depenses; }
+    // « Rentable », « Équilibré » ou « Déficitaire » (selon le signe du bénéfice)
+    QString verdict() const;
 };
+
+// code stocké en base <-> libellé affiché (« A_VENIR » <-> « À venir »). Inconnu -> chaîne vide.
+QString libelleStatut(const QString &code);
+QString codeStatut(const QString &libelle);
 
 struct InfoCompetition
 {

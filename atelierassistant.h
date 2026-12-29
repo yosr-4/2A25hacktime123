@@ -42,7 +42,8 @@ private slots:
     void surReponse(const QString &texte, bool horsLigne);
     void surErreur(const QString &message);
     void surProposition(const AtelierIA::Proposition &p);
-    void choisirCle();
+    void reglagesIA();
+    void surStatut(const QString &texte);
     void nouvelleConversation();
     void ajouterALaBase();
     void preRemplir();
@@ -75,6 +76,7 @@ private:
 
     QList<QPair<Type, QString>> m_messages;
     bool m_attente = false;
+    QString m_texteAttente;      // « attente du service gratuit... » (vide : texte par défaut)
     AtelierIA::Proposition m_prop;
     bool m_aProp = false;
 };
