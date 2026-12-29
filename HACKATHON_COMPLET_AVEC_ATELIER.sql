@@ -298,7 +298,7 @@ BEGIN
     DBMS_OUTPUT.PUT_LINE('   = structure a jour');
 END;
 /
-
+-- lalalalallalalalalallallaa
 -- =====================================================================
 --  PARTIE 2 : DONNEES DE L'EXPORT (21/12/2026)
 --  Une ligne deja presente (meme cle, meme login, meme email...) est
